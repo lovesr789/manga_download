@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+downloads/
+build/
+dist/
+*.spec
+sample.html
+catalog.html
+.codex/
+.env
+.env.*
