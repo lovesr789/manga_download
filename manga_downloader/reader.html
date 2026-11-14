@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#13161b;color:#edf1f7;font:15px system-ui}
+header{position:sticky;top:0;background:#242b35f5;padding:12px 18px;z-index:2;display:flex;gap:12px;align-items:center;flex-wrap:wrap;border-bottom:1px solid #404958}
+h1{font-size:15px;margin:0;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button,select,input{font:inherit}button,select{background:#354255;color:white;border:1px solid #56647a;border-radius:6px;padding:7px 10px;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}#play{background:#285c99}a{color:#9cd6ff}label{display:flex;gap:6px;align-items:center}[hidden]{display:none!important}
+input[type=number]{width:65px}input[type=range]{width:100px}main{width:min(100%,900px);margin:auto}img{display:block;width:100%;height:auto}
+body.paged main{width:100%!important}body.paged img{display:none}body.paged img.active{display:block;max-height:calc(100dvh - var(--bar,140px));width:100%;object-fit:contain}
+footer{text-align:center;padding:20px;color:#a8b7cc}#error{display:none;padding:16px;text-align:center;color:#ffb5a9}
+</style>
+<body class="paged"><header>
+<h1>__TITLE__</h1>
+<select id="mode" aria-label="閱讀模式"><option value="paged">逐張播放</option><option value="scroll">連續捲動</option></select>
+<button id="prev">上一張</button><button id="play">自動播放</button><button id="next">下一張</button>
+<label>進度 <select id="page" aria-label="跳至圖片"></select></label>
+<label id="intervalControl">每張 <input id="interval" type="number" min="1" max="300" value="5"> 秒</label>
+<label id="speedControl" hidden>速度 <input id="speed" type="range" min="10" max="200" value="45"><output id="speedValue">45 px/s</output></label>
+<label id="widthControl" hidden>寬度 <input id="width" type="range" min="360" max="1600" value="900"></label>
+<button id="fullscreen">全螢幕</button><a href="__INDEX__">章節目錄</a></header>
+<div id="error" role="status">這張圖片無法載入，可按「下一張」繼續。</div>
+<main>__IMAGES__</main>
+<footer>空白鍵：播放／暫停 · ← →：換圖 · F：全螢幕 · 播放到最後一張會自動停止</footer>
+<script>
+const $=id=>document.getElementById(id),images=[...document.querySelectorAll('main img')];
+let index=0,running=false,last=0,elapsed=0,position=0,loading=false;
+const paged=()=>$('mode').value==='paged';
+images.forEach((img,i)=>$('page').add(new Option(`${i+1} / ${images.length}`,i)));
+function state(){
+ $('play').textContent=running?'暫停':'自動播放';
+ $('prev').disabled=index===0;$('next').disabled=index===images.length-1;$('page').value=index;
+}
+function stop(){running=false;elapsed=0;state()}
+function show(n){
+ images[index]?.classList.remove('active');index=Math.max(0,Math.min(images.length-1,n));
+ const img=images[index];if(!img)return;
+ img.classList.add('active');img.loading='eager';loading=!img.complete;
+ $('error').style.display=img.complete&&!img.naturalWidth?'block':'none';elapsed=0;
+ if(!paged())img.scrollIntoView({block:'start'});
+ if(images[index+1])images[index+1].loading='eager';state();
+}
+images.forEach((img,i)=>{
+ img.addEventListener('load',()=>{if(i===index){loading=false;elapsed=0;$('error').style.display='none'}});
+ img.addEventListener('error',()=>{if(i===index){loading=false;$('error').style.display='block';stop()}});
+});
+$('prev').onclick=()=>show(index-1);$('next').onclick=()=>show(index+1);
+$('page').onchange=()=>show(Number($('page').value));
+$('play').onclick=()=>{
+ if(!running&&paged()&&index===images.length-1)show(0);
+ if(!running&&!paged()&&scrollY+innerHeight>=document.documentElement.scrollHeight-2)window.scrollTo(0,0);
+ running=!running;last=0;elapsed=0;position=scrollY;state();
+};
+$('interval').onchange=()=>{const n=Number($('interval').value);$('interval').value=Number.isFinite(n)?Math.max(1,Math.min(300,n)):5;elapsed=0};
+$('width').oninput=()=>document.querySelector('main').style.width=`min(100%,${$('width').value}px)`;
+$('speed').oninput=()=>$('speedValue').textContent=`${$('speed').value} px/s`;
+$('mode').onchange=()=>{
+ stop();document.body.classList.toggle('paged',paged());
+ $('intervalControl').hidden=!paged();$('speedControl').hidden=paged();$('widthControl').hidden=paged();
+ if(paged())window.scrollTo(0,0);else show(index);
+};
+async function fullscreen(){try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen()}catch{}}
+$('fullscreen').onclick=fullscreen;
+new ResizeObserver(()=>document.body.style.setProperty('--bar',`${document.querySelector('header').offsetHeight+12}px`)).observe(document.querySelector('header'));
+document.addEventListener('keydown',e=>{
+ if(['INPUT','SELECT'].includes(e.target.tagName))return;
+ if(e.code==='Space'){e.preventDefault();$('play').click()}
+ if(e.code==='ArrowRight'){e.preventDefault();show(index+1)}
+ if(e.code==='ArrowLeft'){e.preventDefault();show(index-1)}
+ if(e.code==='KeyF')fullscreen();
+});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});
+window.addEventListener('scroll',()=>{position=scrollY},{passive:true});
+window.addEventListener('wheel',()=>{if(!paged())stop()},{passive:true});
+function tick(t){
+ const dt=last?Math.min(t-last,100):0;last=t;
+ if(running){
+  if(paged()){
+   if(!loading){elapsed+=dt;if(elapsed>=Math.max(1,Number($('interval').value)||5)*1000){
+    if(index===images.length-1)stop();else show(index+1);
+   }}
+  }else{
+   position+=dt*Number($('speed').value)/1000;window.scrollTo(0,position);
+   if(scrollY+innerHeight>=document.documentElement.scrollHeight-2)stop();
+  }
+ }
+ requestAnimationFrame(tick);
+}
+show(0);requestAnimationFrame(tick);
+</script></body></html>

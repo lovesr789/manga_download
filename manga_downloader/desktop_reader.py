@@ -1,0 +1,449 @@
+"""Native Tk reader. Images are decoded from disk; no browser or server is used."""
+from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from pathlib import Path
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from PIL import Image, ImageOps, ImageTk
+
+from .reader import local_images, natural_key
+from .image_restore import restore_image, source_url
+
+
+def find_chapters(folder: Path) -> list[tuple[Path, list[str]]]:
+    folder = folder.resolve()
+    chapters = []
+    candidates = [folder, *(p for p in folder.rglob('*') if p.is_dir() and not p.is_symlink())]
+    for candidate in sorted(candidates, key=natural_key):
+        files = local_images(candidate)
+        if files:
+            chapters.append((candidate, files))
+    if not chapters:
+        raise ValueError('這個資料夾中沒有可閱讀的圖片。')
+    return chapters
+
+
+def decode_image(path: Path, width: int, height: int, fit_width: bool) -> Image.Image:
+    with Image.open(path) as source:
+        restored = restore_image(source, source_url(path))
+        image = ImageOps.exif_transpose(restored).convert('RGB')
+    ratio = width / image.width
+    if not fit_width:
+        ratio = min(ratio, height / image.height)
+    size = (max(1, round(image.width * ratio)), max(1, round(image.height * ratio)))
+    return image.resize(size, Image.Resampling.LANCZOS)
+
+
+def group_fragments(paths):
+    """Infer fixed-height cuts; shorter tails terminate a source image.
+
+    Exact multiples have no size-based boundary, so groups remain editable.
+    Ordinary, irregular image collections are left as individual pictures.
+    """
+    sizes = []
+    for path in paths:
+        with Image.open(path) as image:
+            w, h = image.size
+            sizes.append((h, w) if image.getexif().get(274) in (5, 6, 7, 8) else (w, h))
+    if not sizes:
+        return []
+    (width, cut), count = Counter(sizes).most_common(1)[0]
+    if (count < 3 or count < len(sizes) * .5
+            or not any(w == width and h < cut for w, h in sizes)
+            or any(w == width and h > cut for w, h in sizes)):
+        return [(p,) for p in paths]
+    groups, pending = [], []
+    for path, (w, h) in zip(paths, sizes):
+        if w != width:
+            if pending:
+                groups.append(tuple(pending))
+                pending = []
+            groups.append((path,))
+            continue
+        pending.append(path)
+        if h < cut:
+            groups.append(tuple(pending))
+            pending = []
+    if pending:
+        groups.append(tuple(pending))
+    return groups
+
+
+def pair_pages(paths):
+    """Two consecutive files form one page; retain an unpaired final file."""
+    return [tuple(paths[i:i + 2]) for i in range(0, len(paths), 2)]
+
+
+def decode_page(paths, width, height, fit_width, sizing='完整顯示'):
+    if isinstance(paths, Path):
+        return decode_image(paths, width, height, fit_width)
+    # Restore each file before joining. Scale all fragments by the same ratio.
+    images = []
+    for path in paths:
+        with Image.open(path) as source:
+            image = ImageOps.exif_transpose(restore_image(source, source_url(path))).convert('RGB')
+        images.append(image)
+    native_width = max(im.width for im in images)
+    heights = [max(1, round(im.height * native_width / im.width)) for im in images]
+    native_height = sum(heights)
+    ratio = width / native_width
+    if sizing == '原圖寬度':
+        ratio = min(1, ratio)
+    if not fit_width:
+        ratio = min(ratio, height / native_height)
+    target_width = max(1, round(native_width * ratio))
+    boundaries = [0]
+    for h in heights:
+        boundaries.append(boundaries[-1] + h)
+    ys = [round(y * ratio) for y in boundaries]
+    result = Image.new('RGB', (target_width, max(1, ys[-1])))
+    for i, image in enumerate(images):
+        h = ys[i + 1] - ys[i]
+        if h:
+            result.paste(image.resize((target_width, h), Image.Resampling.LANCZOS), (0, ys[i]))
+    return result
+
+
+class DesktopReader(tk.Toplevel):
+    def __init__(self, master, folder: Path | None = None):
+        super().__init__(master)
+        self.title('本機圖片閱讀器')
+        self.geometry('1100x820')
+        self.minsize(760, 500)
+        self.chapters = []
+        self.groups = {}
+        self.chapter = 0
+        self.page = 0
+        self.running = False
+        self.loading = False
+        self.closed = False
+        self.photo = None
+        self.display_key = None
+        self.pending_key = None
+        self.future = None
+        self.prefetch = None
+        self.prefetch_key = None
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='local-image')
+        self.mode = tk.StringVar(value='兩張合併')
+        self.sizing = tk.StringVar(value='原圖寬度')
+        self.seconds = tk.StringVar(value='5')
+        self.speed = tk.DoubleVar(value=60)
+        self.status = tk.StringVar(value='選擇本機圖片資料夾開始閱讀。')
+        self.progress = tk.StringVar()
+        self.resize_job = None
+        self.deadline = 0
+        self.scroll_start = 0
+        self.last_tick = time.monotonic()
+        self.scroll_position = 0.0
+        bar = ttk.Frame(self, padding=10)
+        bar.pack(fill='x')
+        ttk.Button(bar, text='選擇資料夾', command=self.choose_folder).pack(side='left')
+        self.chapter_box = ttk.Combobox(bar, state='readonly', width=48)
+        self.chapter_box.pack(side='left', fill='x', expand=True, padx=10)
+        self.chapter_box.bind('<<ComboboxSelected>>', self.select_chapter)
+        ttk.Button(bar, text='全螢幕 F', command=self.fullscreen).pack(side='right')
+        controls = ttk.Frame(self, padding=(10, 0, 10, 10))
+        controls.pack(fill='x')
+        self.previous = ttk.Button(controls, text='上一張 ←', command=lambda: self.navigate(-1))
+        self.previous.pack(side='left')
+        self.play = ttk.Button(controls, text='自動播放', command=self.toggle)
+        self.play.pack(side='left', padx=6)
+        self.next = ttk.Button(controls, text='下一張 →', command=lambda: self.navigate(1))
+        self.next.pack(side='left')
+        modes = ttk.Combobox(controls, textvariable=self.mode, values=('兩張合併', '合併逐張', '逐張播放', '長圖捲動'),
+                             width=10, state='readonly')
+        modes.pack(side='left', padx=10)
+        modes.bind('<<ComboboxSelected>>', lambda _: self.change_mode())
+        ttk.Label(controls, text='每張／底部停留').pack(side='left')
+        interval = ttk.Spinbox(controls, textvariable=self.seconds, from_=1, to=300, width=5)
+        interval.pack(side='left', padx=4)
+        ttk.Label(controls, text='秒').pack(side='left')
+        ttk.Label(controls, text='捲動速度').pack(side='left', padx=(12, 4))
+        ttk.Scale(controls, variable=self.speed, from_=10, to=200, length=100).pack(side='left')
+        corrections = ttk.Frame(self, padding=(10, 0, 10, 6))
+        corrections.pack(fill='x')
+        ttk.Label(corrections, text='合併圖大小').pack(side='left')
+        sizing = ttk.Combobox(corrections, textvariable=self.sizing,
+                             values=('原圖寬度', '適合寬度', '完整顯示'), width=10, state='readonly')
+        sizing.pack(side='left', padx=(4, 12))
+        sizing.bind('<<ComboboxSelected>>', lambda _: self.change_mode())
+        self.merge_button = ttk.Button(corrections, text='合併下一張', command=self.merge_next, state='disabled')
+        self.merge_button.pack(side='left')
+        self.split_button = ttk.Button(corrections, text='拆開此張', command=self.split_current, state='disabled')
+        self.split_button.pack(side='left', padx=6)
+        ttk.Label(corrections, text='「合併逐張」模式可修正自動分組。').pack(side='left')
+        viewport = ttk.Frame(self)
+        viewport.pack(fill='both', expand=True)
+        self.canvas = tk.Canvas(viewport, bg='#15191f', highlightthickness=0, yscrollincrement=1)
+        scrollbar = ttk.Scrollbar(viewport, orient='vertical', command=self.manual_scroll)
+        self.scrollbar = scrollbar
+        self.canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side='right', fill='y')
+        self.canvas.pack(side='left', fill='both', expand=True)
+        self.canvas.bind('<Configure>', self.resize)
+        self.canvas.bind('<MouseWheel>', self.wheel)
+        bottom = ttk.Frame(self, padding=10)
+        bottom.pack(fill='x')
+        ttk.Label(bottom, textvariable=self.progress).pack(side='left')
+        ttk.Label(bottom, textvariable=self.status).pack(side='left', padx=16)
+        ttk.Label(bottom, text='空白鍵：播放／暫停').pack(side='right')
+        self.bind('<KeyPress>', self.key)
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.after(30, self.tick)
+        self.update_idletasks()
+        if folder is not None:
+            self.load_folder(folder)
+
+    def interval(self):
+        try:
+            return max(1.0, min(300.0, float(self.seconds.get())))
+        except ValueError:
+            return 5.0
+
+    def choose_folder(self):
+        folder = filedialog.askdirectory(parent=self, title='選擇圖片、作品或下載資料夾')
+        if folder:
+            self.load_folder(Path(folder))
+
+    def load_folder(self, folder):
+        try:
+            chapters = find_chapters(folder)
+            selected = folder.resolve()
+            if local_images(selected) and (selected / 'manifest.json').is_file():
+                chapters = find_chapters(selected.parent)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('本機閱讀器', str(exc), parent=self)
+            return
+        self.pause()
+        self.chapters = chapters
+        self.groups = {}
+        self.chapter = next((i for i, (p, _) in enumerate(chapters) if p == selected), 0)
+        root = selected.parent if any(not p.is_relative_to(selected) for p, _ in chapters) else selected
+        self.chapter_box['values'] = [str(path.relative_to(root)) if path != root else path.name
+                                      for path, _ in chapters]
+        self.chapter_box.current(self.chapter)
+        self.show(0)
+
+    def select_chapter(self, _=None):
+        self.pause()
+        self.chapter = self.chapter_box.current()
+        self.show(0)
+
+    def change_mode(self):
+        self.pause()
+        state = 'normal' if self.mode.get() == '合併逐張' else 'disabled'
+        self.merge_button.configure(state=state)
+        self.split_button.configure(state=state)
+        self.show(self.page)
+
+    def navigate(self, direction):
+        if self.chapters:
+            self.show(self.page + direction)
+
+    def page_groups(self):
+        folder, files = self.chapters[self.chapter]
+        if self.mode.get() == '兩張合併':
+            return pair_pages([folder / name for name in files])
+        if self.mode.get() != '合併逐張':
+            return [(folder / name,) for name in files]
+        if folder not in self.groups:
+            self.groups[folder] = group_fragments([folder / name for name in files])
+        return self.groups[folder]
+
+    def page_count(self):
+        return len(self.page_groups())
+
+    def merge_next(self):
+        if not self.chapters or self.mode.get() != '合併逐張':
+            return
+        groups = self.page_groups()
+        if self.page + 1 < len(groups):
+            self.pause()
+            groups[self.page:self.page + 2] = [groups[self.page] + groups[self.page + 1]]
+            self.show(self.page)
+
+    def split_current(self):
+        if not self.chapters or self.mode.get() != '合併逐張':
+            return
+        groups = self.page_groups()
+        if len(groups[self.page]) > 1:
+            self.pause()
+            groups[self.page:self.page + 1] = [(path,) for path in groups[self.page]]
+            self.show(self.page)
+
+    def render_key(self, page):
+        paths = self.page_groups()[page]
+        merged = self.mode.get() in ('兩張合併', '合併逐張')
+        return (paths if merged else paths[0], max(1, self.canvas.winfo_width()),
+                max(1, self.canvas.winfo_height()),
+                self.mode.get() == '長圖捲動' or (merged and self.sizing.get() != '完整顯示'),
+                self.sizing.get() if merged else '完整顯示')
+
+    def show(self, page):
+        if not self.chapters:
+            return
+        try:
+            files = self.page_groups()
+        except (OSError, ValueError) as exc:
+            self.pause()
+            if self.future:
+                self.future.cancel()
+            self.future = None
+            self.display_key = None
+            self.loading = False
+            self.status.set(f'無法分析圖片：{exc}')
+            return
+        self.page = max(0, min(len(files) - 1, page))
+        self.progress.set(f'{self.page + 1} / {len(files)} 張')
+        self.previous.configure(state='disabled' if self.page == 0 else 'normal')
+        self.next.configure(state='disabled' if self.page == len(files) - 1 else 'normal')
+        self.title(f'{self.chapters[self.chapter][0].name} — 本機圖片閱讀器')
+        self.loading = True
+        self.canvas.delete('all')
+        self.canvas.create_text(30, 30, anchor='nw', fill='white', text='讀取本機圖片…')
+        self.pending_key = self.render_key(self.page)
+        if self.future:
+            self.future.cancel()
+        if self.prefetch is not None and self.prefetch_key == self.pending_key:
+            self.future = self.prefetch
+            self.prefetch = None
+        else:
+            if self.prefetch:
+                self.prefetch.cancel()
+            self.prefetch = None
+            self.future = self.pool.submit(decode_page, *self.pending_key)
+        self.status.set(' + '.join(p.name for p in files[self.page]))
+
+    def finish_render(self):
+        future, self.future = self.future, None
+        try:
+            image = future.result()
+            self.photo = ImageTk.PhotoImage(image, master=self)
+            self.canvas.delete('all')
+            width = self.canvas.winfo_width()
+            self.canvas.create_image(width // 2, 0, anchor='n', image=self.photo)
+            self.canvas.configure(scrollregion=(0, 0, width, image.height))
+            self.canvas.yview_moveto(0)
+            self.scroll_position = 0.0
+            self.display_key = self.pending_key
+            self.deadline = time.monotonic() + self.interval()
+            self.scroll_start = self.deadline
+            self.status.set(' + '.join(p.name for p in self.page_groups()[self.page]))
+            if self.page + 1 < self.page_count():
+                self.prefetch_key = self.render_key(self.page + 1)
+                self.prefetch = self.pool.submit(decode_page, *self.prefetch_key)
+        except Exception as exc:
+            self.pause()
+            self.canvas.delete('all')
+            self.canvas.create_text(30, 30, anchor='nw', width=650, fill='#ffb5a9',
+                                    text=f'無法讀取圖片：{exc}\n可按「下一張」繼續。')
+            self.status.set('圖片讀取失敗')
+            self.display_key = None
+        self.loading = False
+
+    def resize(self, _):
+        if self.resize_job:
+            self.after_cancel(self.resize_job)
+        self.resize_job = self.after(180, self.rerender)
+
+    def rerender(self):
+        self.resize_job = None
+        if self.chapters and self.render_key(self.page) != self.pending_key:
+            self.show(self.page)
+
+    def pause(self):
+        self.running = False
+        self.play.configure(text='自動播放')
+
+    def toggle(self):
+        if not self.chapters:
+            self.choose_folder()
+            return
+        if self.running:
+            self.pause()
+            return
+        if not self.loading and self.display_key is None:
+            return
+        if self.page == self.page_count() - 1 and self.chapter == len(self.chapters) - 1:
+            if not self.scrolls_current() or self.canvas.yview()[1] >= .99999:
+                self.show(0)
+        self.running = True
+        self.deadline = time.monotonic() + self.interval()
+        self.scroll_start = self.deadline
+        self.play.configure(text='暫停')
+
+    def scrolls_current(self):
+        return self.mode.get() == '長圖捲動' or (
+            self.mode.get() in ('兩張合併', '合併逐張') and self.sizing.get() != '完整顯示')
+
+    def advance(self):
+        if self.page + 1 < self.page_count():
+            self.show(self.page + 1)
+        elif self.chapter + 1 < len(self.chapters) and self.chapters[self.chapter + 1][0].parent == self.chapters[self.chapter][0].parent:
+            self.chapter += 1
+            self.chapter_box.current(self.chapter)
+            self.show(0)
+        else:
+            self.pause()
+            self.status.set('已播放到最後一話。')
+
+    def tick(self):
+        if self.closed:
+            return
+        now = time.monotonic()
+        dt = min(now - self.last_tick, .1)
+        self.last_tick = now
+        if self.future is not None and self.future.done():
+            self.finish_render()
+        if self.running and not self.loading:
+            if self.scrolls_current() and self.canvas.yview()[1] < .99999:
+                if self.mode.get() == '長圖捲動' or now >= self.scroll_start:
+                    self.scroll_position += float(self.speed.get()) * dt
+                    height = max(1, self.photo.height())
+                    self.canvas.yview_moveto(self.scroll_position / height)
+                self.deadline = now + self.interval()
+            elif now >= self.deadline:
+                self.advance()
+        self.after(30, self.tick)
+
+    def manual_scroll(self, *args):
+        self.pause()
+        self.canvas.yview(*args)
+        self.sync_scroll()
+
+    def sync_scroll(self):
+        if self.photo:
+            self.scroll_position = self.canvas.yview()[0] * self.photo.height()
+
+    def wheel(self, event):
+        self.pause()
+        self.canvas.yview_scroll(-int(event.delta / 120) * 80, 'units')
+        self.sync_scroll()
+        return 'break'
+
+    def fullscreen(self):
+        self.attributes('-fullscreen', not self.attributes('-fullscreen'))
+
+    def key(self, event):
+        if isinstance(event.widget, (ttk.Entry, ttk.Spinbox, ttk.Combobox)):
+            return
+        if event.keysym == 'space':
+            self.toggle()
+        elif event.keysym == 'Left':
+            self.navigate(-1)
+        elif event.keysym == 'Right':
+            self.navigate(1)
+        elif event.keysym.lower() == 'f':
+            self.fullscreen()
+        elif event.keysym == 'Escape':
+            self.attributes('-fullscreen', False)
+        else:
+            return
+        return 'break'
+
+    def close(self):
+        self.closed = True
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.destroy()

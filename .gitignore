@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .venv/
+.venv-video/
 downloads/
 build/
 dist/
@@ -10,3 +11,4 @@ catalog.html
 .codex/
 .env
 .env.*
+.diagnostics/

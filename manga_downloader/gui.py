@@ -4,7 +4,6 @@ import queue
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-import webbrowser
 
 from .download import Cancelled, Client, book_folder, download_chapter
 
@@ -78,7 +77,8 @@ class App(tk.Tk):
         row = ttk.Frame(frame)
         row.pack(fill="x")
         ttk.Button(row, text="開啟下載資料夾", command=self.open_folder).pack(side="left")
-        ttk.Button(row, text="開啟本機閱讀目錄", command=self.open_reader).pack(side="left", padx=8)
+        ttk.Button(row, text="開啟本機閱讀器", command=self.open_reader).pack(side="left", padx=8)
+        ttk.Button(row, text="選擇圖片資料夾閱讀", command=self.choose_reader).pack(side="left")
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(100, self.poll)
 
@@ -221,11 +221,27 @@ class App(tk.Tk):
             messagebox.showinfo("下載資料夾", "尚未建立下載資料夾。")
 
     def open_reader(self):
-        reader = self.output_folder() / "index.html"
-        if reader.is_file():
-            webbrowser.open(reader.as_uri())
-        else:
-            messagebox.showinfo("本機閱讀", "完成至少一個章節後，即可開啟閱讀目錄。")
+        if self.busy:
+            messagebox.showinfo("本機閱讀", "請等候目前工作完成，或先取消工作後再開啟閱讀器。")
+            return
+        self.read_folder(self.output_folder())
+
+    def choose_reader(self):
+        if self.busy:
+            messagebox.showinfo("本機閱讀", "請等候目前工作完成，或先取消工作後再開啟閱讀器。")
+            return
+        folder = filedialog.askdirectory(title="選擇圖片、作品或下載資料夾", initialdir=self.destination.get())
+        if folder:
+            self.read_folder(Path(folder))
+
+    def read_folder(self, folder):
+        try:
+            from .desktop_reader import DesktopReader
+            DesktopReader(self, folder)
+        except ImportError:
+            messagebox.showerror("本機閱讀", "缺少圖片套件。請執行 python -m pip install -r requirements.txt")
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("本機閱讀", str(exc))
 
     def close(self):
         self.cancel.set()

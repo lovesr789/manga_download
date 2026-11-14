@@ -1,0 +1,128 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+from manga_downloader.desktop_reader import decode_image, decode_page, group_fragments, pair_pages, find_chapters, DesktopReader
+
+
+class DesktopReaderTests(unittest.TestCase):
+    def test_fixed_pairs_keep_order_and_odd_final_image(self):
+        paths = [Path(f'{i:04d}.jpg') for i in range(1, 6)]
+        self.assertEqual(pair_pages(paths), [tuple(paths[:2]), tuple(paths[2:4]), (paths[4],)])
+        self.assertEqual(pair_pages([]), [])
+        self.assertEqual(pair_pages(paths[:1]), [(paths[0],)])
+        self.assertEqual(pair_pages(paths[:4]), [tuple(paths[:2]), tuple(paths[2:4])])
+
+    def test_pair_mode_joins_top_to_bottom_before_next_pair(self):
+        with tempfile.TemporaryDirectory() as temp:
+            paths = [Path(temp) / f'{i}.jpg' for i in range(4)]
+            for path, color in zip(paths, ('red', 'blue', 'green', 'white')):
+                Image.new('RGB', (40, 60), color).save(path, quality=100, subsampling=0)
+            groups = pair_pages(paths)
+            first = decode_page(groups[0], 40, 120, False)
+            second = decode_page(groups[1], 40, 120, False)
+            self.assertEqual(first.size, (40, 120))
+            self.assertGreater(first.getpixel((20, 30))[0], 250)
+            self.assertGreater(first.getpixel((20, 90))[2], 250)
+            self.assertEqual(second.getpixel((20, 90)), (255, 255, 255))
+
+    def test_group_and_join_fragments_then_fit_whole_picture(self):
+        with tempfile.TemporaryDirectory() as temp:
+            paths = [Path(temp) / f'{i}.png' for i in range(7)]
+            for i, (path, height) in enumerate(zip(paths, (800, 800, 800, 608, 800, 800, 200))):
+                Image.new('RGB', (720, height), ('red', 'blue')[i % 2]).save(path)
+            groups = group_fragments(paths)
+            self.assertEqual(groups, [tuple(paths[:4]), tuple(paths[4:])])
+            image = decode_page(groups[0], 720, 3008, False)
+            self.assertEqual(image.size, (720, 3008))
+            self.assertEqual(image.getpixel((0, 799)), (255, 0, 0))
+            self.assertEqual(image.getpixel((0, 800)), (0, 0, 255))
+            self.assertEqual(image.getpixel((0, 3007)), (0, 0, 255))
+            self.assertEqual(decode_page(groups[0], 1000, 752, False).size, (180, 752))
+            self.assertEqual(decode_page(groups[0], 1000, 752, True, '原圖寬度').size, (720, 3008))
+            self.assertEqual(decode_page(groups[0], 1000, 752, True, '適合寬度').size, (1000, 4178))
+            self.assertEqual(decode_page((paths[0],), 1000, 752, True, '原圖寬度').size, (720, 800))
+
+    def test_uniform_pictures_and_width_changes_do_not_merge_together(self):
+        with tempfile.TemporaryDirectory() as temp:
+            paths = [Path(temp) / f'{i}.png' for i in range(5)]
+            for path in paths:
+                Image.new('RGB', (720, 800)).save(path)
+            self.assertEqual(group_fragments(paths), [(p,) for p in paths])
+            Image.new('RGB', (600, 100)).save(paths[3])
+            Image.new('RGB', (720, 200)).save(paths[4])
+            self.assertEqual(group_fragments(paths), [tuple(paths[:3]), (paths[3],), (paths[4],)])
+    def test_chapters_and_images_follow_numeric_order_without_writes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for chapter in ('10', '2'):
+                folder = root / chapter
+                folder.mkdir()
+                for filename in ('10.jpg', '2.jpg', '1.jpg'):
+                    (folder / filename).write_bytes(b'fixture')
+            before = set(root.rglob('*'))
+            with patch('socket.socket', side_effect=AssertionError('No network allowed')):
+                chapters = find_chapters(root)
+            self.assertEqual([p.name for p, _ in chapters], ['2', '10'])
+            self.assertEqual(chapters[0][1], ['1.jpg', '2.jpg', '10.jpg'])
+            self.assertEqual(set(root.rglob('*')), before)
+
+    def test_decode_local_jpeg_png_and_webp_in_both_modes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for extension in ('jpg', 'png', 'webp'):
+                file = Path(temp) / f'image.{extension}'
+                Image.new('RGB', (200, 1000), 'blue').save(file)
+                with patch('socket.socket', side_effect=AssertionError('No network allowed')):
+                    page = decode_image(file, 800, 600, False)
+                    scroll = decode_image(file, 800, 600, True)
+                self.assertEqual(page.size, (120, 600))
+                self.assertEqual(scroll.size, (800, 4000))
+                self.assertEqual(page.getpixel((0, 0))[2], 255 if extension != 'jpg' else 254)
+
+    def test_exif_rotation_is_applied_before_fitting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / 'rotated.jpg'
+            image = Image.new('RGB', (100, 200))
+            exif = image.getexif()
+            exif[274] = 6
+            image.save(file, exif=exif)
+            self.assertEqual(decode_image(file, 800, 600, False).size, (800, 400))
+
+    def test_invalid_image_reports_decode_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / 'broken.jpg'
+            file.write_bytes(b'broken')
+            with self.assertRaises(OSError):
+                decode_image(file, 800, 600, False)
+
+    def test_advance_stops_after_last_page(self):
+        class Status:
+            def set(self, text):
+                self.text = text
+
+        class Reader:
+            chapters = [(Path('chapter'), ['1.jpg', '2.jpg'])]
+            chapter = 0
+            page = 0
+            running = True
+            status = Status()
+
+            def page_count(self):
+                return len(self.chapters[self.chapter][1])
+
+            def show(self, page):
+                self.page = page
+
+            def pause(self):
+                self.running = False
+
+        reader = Reader()
+        DesktopReader.advance(reader)
+        self.assertEqual(reader.page, 1)
+        self.assertTrue(reader.running)
+        DesktopReader.advance(reader)
+        self.assertFalse(reader.running)
+        self.assertEqual(reader.page, 1)
