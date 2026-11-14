@@ -1,5 +1,28 @@
 # Windows 漫畫下載工具
 
+## 本機劇集播放器
+
+雙擊 `video_player.bat` 開啟獨立桌面播放器，或在影片下載視窗按「開啟劇集播放器」，直接觀看目前下載的劇集。播放器使用 Qt Multimedia，不需要另外安裝 VLC，也不透過網頁或網路播放。首次使用先在影片環境安裝：
+
+```powershell
+.venv-video\Scripts\python.exe -m pip install -r requirements-player.txt
+```
+
+若沒有 `.venv-video`，使用 `python -m pip install -r requirements-player.txt`。也可執行 `python video_player.py "D:\Videos"`，或將影片／資料夾拖到 `video_player.bat` 開啟。
+
+- 「開啟資料夾」可選單部劇或影片總資料夾；左側可切換劇集，雙擊集數播放。「開啟影片」會載入同資料夾其他影片，從選定影片開始。
+- 依來源記錄的集數排序；舊資料夾則辨識「第 N 集」或按檔名數字排序，避免第 10 集排在第 2 集之前。下載暫存檔、空檔與分段檔不列入清單。
+- 預設播完自動接同部劇的下一個已下載集數，最後一集播完停止。可取消「自動播放下一集」；不會自動跳到另一部劇。
+- 自動記住每集觀看位置與已看完狀態。「繼續上次觀看」接續該劇上次的集數；已看完的影片再次選取時從頭播放。開啟播放器會還原上次的資料夾與影片。
+- 音量、靜音、播放速度、自動下一集設定與視窗大小會保留。設定調整後儲存；播放進度每 5 秒儲存，暫停、換集與關閉時也會儲存。
+- 支援播放／暫停、上一集／下一集、前後 10 秒、拖曳進度條、從頭播放、0.5～2 倍速、全螢幕，以及影片內嵌音軌／字幕切換。字幕選項只列出影片內嵌的字幕。
+- 空白鍵播放／暫停，左右鍵前後 10 秒，上下鍵調整音量，M 靜音，F 或雙擊影片切換全螢幕，Esc 退出全螢幕，PgUp／PgDn 換集，Ctrl+O 開啟影片，Ctrl+L 開啟資料夾；滑鼠滾輪也可調整音量。
+- 下載新集數後按「重新掃描」更新播放清單，保留目前觀看位置；播放中可持續下載其他集數。
+
+記憶資料儲存在專案的 `.video-player/state.json`，不會修改影片。保留此檔即可保留設定與觀看進度；刪除它可重設。檔名保留下載器的 `[影片ID]` 時，影片搬移或改標題後仍可辨識該集進度。支援 MP4、MKV、WebM 等本機影片，能否播放仍取決於影片編碼；讀取失敗會顯示原因，可選其他集數繼續觀看。
+
+播放引擎 API 參考：[Qt for Python QMediaPlayer](https://doc.qt.io/qtforpython-6/PySide6/QtMultimedia/QMediaPlayer.html)。
+
 ## 影片下載
 
 新增獨立的 `video_downloader.py`，支援 `rouvb1.xyz/v/影片ID` 的單集，以及 `rouvb1.xyz/s/劇集ID` 的全集下載。預設儲存至 `downloads/videos`，以影片名稱與 ID 命名，並合併為 MP4。全集會按集數依序下載，存放於 `downloads/videos/劇集名稱 [劇集ID]/`。
@@ -17,6 +40,12 @@ python -m pip install -r requirements-video.txt
 3. 選擇儲存位置，按「下載所選集數」。視窗會顯示進度及每集狀態。
 4. 可按「取消工作」停止下載，保留已完成的影片與續傳暫存檔。按「開啟下載資料夾」查看影片。
 
+追劇更新時，按「更新已下載劇集」，選擇該劇的資料夾（例如 `downloads/videos/劇集名稱 [劇集ID]`），就會自動取得最新集數並補下載缺少的影片，不必重新尋找網址。已下載的集數會略過；沒有缺集時顯示「已是最新」。未完成的 `.part` 檔仍會嘗試續傳。
+
+要一次更新多部劇，按「批量更新劇集」，選擇影片總資料夾（例如 `downloads/videos`）。程式會辨識其下一層含來源記錄或以「劇名 [ID]」命名的資料夾，依序補下載缺集，並顯示每部劇的處理結果與最後統計。沒有來源的其他資料夾會略過，不會深入掃描更下層；某部劇或某集失敗時會記錄原因並繼續處理其餘項目。可按「取消工作」停止，再次批量更新時會略過已完成影片。
+
+舊版建立的「劇集名稱 [劇集ID]」資料夾也可直接更新。新版會在劇集資料夾內儲存 `.video-series.json` 來源記錄，請保留此檔，之後即使搬移或重新命名資料夾也能更新。單部更新時請選擇該劇資料夾，批量更新時則選擇整個 `videos` 資料夾；先前只下載單集、未保留劇集來源的資料夾，需先以劇集網址下載。
+
 也可執行 `python video_gui.py` 開啟視窗。原有命令列操作仍可使用（劇集網址會下載全集）：
 
 ```powershell
@@ -25,6 +54,7 @@ python video_downloader.py "https://rouvb1.xyz/v/cmv7lm724000xmuxwd7i8fwgq" -o "
 python video_downloader.py "https://rouvb1.xyz/v/cmv7lm724000xmuxwd7i8fwgq" --info
 python video_downloader.py "https://rouvb1.xyz/s/cmur6r3tn0000s60sjultt3eu"
 python video_downloader.py "https://rouvb1.xyz/s/cmur6r3tn0000s60sjultt3eu" --info
+python video_downloader.py --update "D:\Videos\劇集名稱 [劇集ID]"
 ```
 
 若使用專案 `.venv`，請用 `.venv\Scripts\python.exe -m pip install -r requirements-video.txt` 安裝至同一環境。可用 `--ffmpeg "C:\工具\ffmpeg.exe"` 指定現有 FFmpeg。

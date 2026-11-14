@@ -12,3 +12,4 @@ catalog.html
 .env
 .env.*
 .diagnostics/
+.video-player/

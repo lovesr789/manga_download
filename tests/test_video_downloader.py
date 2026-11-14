@@ -9,7 +9,9 @@ import zlib
 from unittest.mock import patch
 
 from video_downloader import (download_video, download_series, normalize_url, parse_video,
-                              parse_series, player_response, unwrap_png, Episode, Series, main)
+                              parse_series, player_response, unwrap_png, Episode, Series, main,
+                              completed_episode_ids, save_series_source, series_url_from_folder,
+                              find_series_folders)
 
 
 URL = "https://rouvb1.xyz/v/test123"
@@ -37,6 +39,22 @@ def png(payload, compressed=True):
 
 
 class VideoTests(unittest.TestCase):
+    def test_batch_discovery_includes_renamed_and_damaged_sources_without_recursion(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            legacy = folder / 'A [series123]'
+            legacy.mkdir()
+            renamed = folder / 'B 自訂劇名'
+            renamed.mkdir()
+            (renamed / '.video-series.json').write_text('{bad', encoding='utf-8')
+            other = folder / 'C 其他'
+            other.mkdir()
+            (other / '巢狀 [nested]').mkdir()
+            (folder / 'D [file]').write_bytes(b'file')
+            self.assertEqual(find_series_folders(folder), [legacy, renamed])
+            with self.assertRaises(ValueError):
+                find_series_folders(folder / 'missing')
+
     def test_series_order_and_array_boundary(self):
         series = parse_series(series_page(), SERIES_URL)
         self.assertEqual(series.title, "測試劇集")
@@ -65,13 +83,56 @@ class VideoTests(unittest.TestCase):
 
     def test_batch_success_and_cancellation(self):
         series = parse_series(series_page(), SERIES_URL)
-        with patch('video_downloader.fetch_video', return_value='video'), \
+        with tempfile.TemporaryDirectory() as folder, \
+                patch('video_downloader.fetch_video', return_value='video'), \
                 patch('video_downloader.download_video') as download:
-            self.assertEqual(download_series(series, Path('videos')), 0)
+            self.assertEqual(download_series(series, Path(folder)), 0)
             self.assertEqual(download.call_count, 2)
             download.side_effect = KeyboardInterrupt
             with self.assertRaises(KeyboardInterrupt):
-                download_series(series, Path('videos'))
+                download_series(series, Path(folder))
+
+    def test_update_legacy_folder_skips_completed_and_keeps_exact_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / '舊劇名 [series123]'
+            folder.mkdir()
+            (folder / '改過標題 [ep1].mp4').write_bytes(b'video')
+            (folder / '第二集 [ep2].mp4.part').write_bytes(b'partial')
+            self.assertEqual(series_url_from_folder(folder), SERIES_URL)
+            with patch('video_downloader.fetch_page', return_value=series_page()), \
+                    patch('video_downloader.fetch_video', return_value='video') as fetch, \
+                    patch('video_downloader.download_video') as download:
+                self.assertEqual(main(['--update', str(folder)]), 0)
+                fetch.assert_called_once_with('https://rouvb1.xyz/v/ep2')
+                download.assert_called_once_with('video', folder, None)
+            renamed = folder.rename(Path(root) / '自行命名')
+            self.assertEqual(series_url_from_folder(renamed), SERIES_URL)
+
+    def test_completed_files_exclude_empty_partials_fragments_and_directories(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            for name in ('A [ep1].mp4', 'B [ep2].mp4.part', 'C [ep3].f123.mp4',
+                         'D [ep4].mp4.ytdl'):
+                (folder / name).write_bytes(b'data')
+            (folder / 'E [ep5].mp4').touch()
+            (folder / 'F [ep6].mp4').mkdir()
+            self.assertEqual(completed_episode_ids(folder), {'ep1'})
+
+    def test_source_validation_and_all_current_update(self):
+        series = parse_series(series_page(), SERIES_URL)
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            with self.assertRaises(ValueError):
+                series_url_from_folder(folder)
+            save_series_source(series, folder)
+            for ep in series.episodes:
+                (folder / f'{ep.title} [{ep.url.rsplit("/", 1)[-1]}].mp4').write_bytes(b'video')
+            with patch('video_downloader.fetch_video') as fetch:
+                self.assertEqual(download_series(series, folder.parent, folder=folder), 0)
+                fetch.assert_not_called()
+            (folder / '.video-series.json').write_text('{broken', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '來源記錄損壞'):
+                series_url_from_folder(folder)
 
     def test_series_info_does_not_download(self):
         with patch('video_downloader.fetch_page', return_value=series_page()), \

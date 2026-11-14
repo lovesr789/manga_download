@@ -12,6 +12,8 @@ from tkinter import filedialog, messagebox, ttk
 
 from manga_downloader.download import safe_name
 from video_downloader import Episode, fetch_page, normalize_url, parse_series, parse_video
+from video_downloader import completed_episode_ids, save_series_source, series_url_from_folder
+from video_downloader import find_series_folders
 
 
 class VideoCancelled(Exception):
@@ -88,6 +90,8 @@ class VideoApp(tk.Tk):
         self.series = None
         self.loaded = False
         self.last_folder = None
+        self.update_folder = None
+        self.pending_update = False
         self.url = tk.StringVar(value=initial_url)
         self.destination = tk.StringVar(value=str(Path(__file__).resolve().parent / "downloads" / "videos"))
         self.caption = tk.StringVar(value="尚未載入影片")
@@ -115,6 +119,12 @@ class VideoApp(tk.Tk):
         self.path_entry.pack(side="left", fill="x", expand=True)
         self.browse_button = ttk.Button(row, text="選擇資料夾", command=self.browse)
         self.browse_button.pack(side="left", padx=(8, 0))
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=(0, 10))
+        self.update_button = ttk.Button(row, text="更新已下載劇集", command=self.update_series)
+        self.update_button.pack(side="left")
+        self.batch_update_button = ttk.Button(row, text="批量更新劇集", command=self.update_all_series)
+        self.batch_update_button.pack(side="left", padx=8)
         ttk.Label(frame, textvariable=self.caption, wraplength=850).pack(anchor="w", pady=(0, 8))
         table = ttk.Frame(frame)
         table.pack(fill="both", expand=True)
@@ -144,13 +154,17 @@ class VideoApp(tk.Tk):
         ttk.Label(frame, textvariable=self.status, wraplength=850).pack(anchor="w", pady=4)
         self.log = tk.Text(frame, height=7, state="disabled", wrap="word", font=("Microsoft JhengHei UI", 9))
         self.log.pack(fill="x", pady=6)
-        ttk.Button(frame, text="開啟下載資料夾", command=self.open_folder).pack(anchor="w")
+        row = ttk.Frame(frame)
+        row.pack(fill="x")
+        ttk.Button(row, text="開啟下載資料夾", command=self.open_folder).pack(side="left")
+        ttk.Button(row, text="開啟劇集播放器", command=self.open_player).pack(side="left", padx=8)
         self.url.trace_add("write", self.invalidate)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_timer = self.after(100, self.poll)
 
     def invalidate(self, *_):
         self.loaded = False
+        self.update_folder = None
         self.start_button.configure(state="disabled")
         self.caption.set("網址已變更，請重新取得集數。")
 
@@ -158,6 +172,127 @@ class VideoApp(tk.Tk):
         folder = filedialog.askdirectory(initialdir=self.destination.get())
         if folder:
             self.destination.set(folder)
+
+    def update_series(self):
+        if self.busy:
+            return
+        selected = filedialog.askdirectory(title="選擇要更新的劇集資料夾",
+                                           initialdir=self.destination.get())
+        if not selected:
+            return
+        folder = Path(selected).resolve()
+        self.loaded = False
+        self.pending_update = False
+        self.tree.delete(*self.tree.get_children())
+        self.status.set("正在檢查劇集更新…")
+        self.progress["value"] = 0
+        self.total_progress.set("")
+
+        def job():
+            url = series_url_from_folder(folder)
+            series = parse_series(fetch_page(url), url)
+            completed = completed_episode_ids(folder)
+            if self.cancel.is_set():
+                raise VideoCancelled()
+            save_series_source(series, folder)
+            self.events.put(("update_catalog", series, folder, completed))
+        self.run(job)
+
+    def update_all_series(self):
+        if self.busy:
+            return
+        selected = filedialog.askdirectory(title="選擇包含各部劇集的影片總資料夾",
+                                           initialdir=self.destination.get())
+        if not selected:
+            return
+        root = Path(selected).resolve()
+        self.loaded = False
+        self.pending_update = False
+        self.update_folder = None
+        self.series = None
+        self.episodes = ()
+        self.last_folder = root
+        self.tree.delete(*self.tree.get_children())
+        self.caption.set("批量更新劇集")
+        self.status.set("正在掃描劇集資料夾…")
+        self.progress["value"] = 0
+        self.total_progress.set("")
+
+        def job():
+            folders = find_series_folders(root)
+            if self.cancel.is_set():
+                raise VideoCancelled()
+            self.events.put(("batch_catalog", folders))
+            if not folders:
+                self.events.put(("status", "找不到可更新的劇集，請選擇包含「劇名 [ID]」或來源記錄的資料夾。"))
+                return
+            updated = current = failed = downloaded = 0
+            dependencies_checked = False
+            for index, folder in enumerate(folders, 1):
+                if self.cancel.is_set():
+                    raise VideoCancelled()
+                iid = str(index)
+                label = f"劇集 {index}/{len(folders)} · {folder.name}"
+                self.events.put(("episode", iid, "檢查中"))
+                self.events.put(("progress", (index - 1) / len(folders) * 100, label))
+                try:
+                    url = series_url_from_folder(folder)
+                    series = parse_series(fetch_page(url), url)
+                    if self.cancel.is_set():
+                        raise VideoCancelled()
+                    completed = completed_episode_ids(folder)
+                    missing = [ep for ep in series.episodes if ep.url.rsplit('/', 1)[-1] not in completed]
+                    save_series_source(series, folder)
+                    if not missing:
+                        current += 1
+                        self.events.put(("episode", iid, "已是最新"))
+                    else:
+                        if not dependencies_checked:
+                            check_video_dependencies()
+                            dependencies_checked = True
+                        errors = 0
+                        for position, ep in enumerate(missing, 1):
+                            if self.cancel.is_set():
+                                raise VideoCancelled()
+                            self.events.put(("episode", iid, f"下載 {position}/{len(missing)}"))
+                            self.events.put(("progress", (index - 1 + (position - 1) / len(missing)) /
+                                             len(folders) * 100, f"{label} · {ep.title}"))
+
+                            def on_line(line):
+                                match = re.search(r'\[download\]\s+([\d.]+)%', line)
+                                if match:
+                                    fraction = min(float(match[1]) / 100, 1)
+                                    self.events.put(("progress", (index - 1 + (position - 1 + fraction) /
+                                                     len(missing)) / len(folders) * 100,
+                                                     f"{label} · {ep.title} · {match[1]}%"))
+                                else:
+                                    self.events.put(("log", f"{folder.name} · {ep.title}：{line}"))
+                            try:
+                                run_video_job(ep.url, folder, self.cancel, on_line)
+                            except VideoCancelled:
+                                raise
+                            except Exception as exc:
+                                errors += 1
+                                self.events.put(("log", f"{folder.name} · {ep.title}：{exc}"))
+                            else:
+                                downloaded += 1
+                        if errors:
+                            failed += 1
+                            self.events.put(("episode", iid, f"{errors} 集失敗"))
+                        else:
+                            updated += 1
+                            self.events.put(("episode", iid, f"補齊 {len(missing)} 集"))
+                except VideoCancelled:
+                    self.events.put(("episode", iid, "已取消"))
+                    raise
+                except Exception as exc:
+                    failed += 1
+                    self.events.put(("episode", iid, "失敗"))
+                    self.events.put(("log", f"{folder.name}：{exc}"))
+                self.events.put(("progress", index / len(folders) * 100, f"已處理 {index}/{len(folders)} 部劇集"))
+            self.events.put(("status", f"批量更新結束：{updated} 部已更新，{current} 部已是最新，"
+                             f"{failed} 部失敗；共補下載 {downloaded} 集。"))
+        self.run(job)
 
     def select_all(self, selected):
         if not self.busy:
@@ -169,7 +304,8 @@ class VideoApp(tk.Tk):
     def set_busy(self, value):
         self.busy = value
         for widget in (self.url_entry, self.load_button, self.path_entry,
-                       self.browse_button, self.all_button, self.none_button):
+                       self.browse_button, self.update_button, self.batch_update_button,
+                       self.all_button, self.none_button):
             widget.configure(state="disabled" if value else "normal")
         self.start_button.configure(state="normal" if not value and self.loaded else "disabled")
         self.cancel_button.configure(state="normal" if value else "disabled")
@@ -192,6 +328,7 @@ class VideoApp(tk.Tk):
     def load(self):
         if self.busy:
             return
+        self.update_folder = None
         url = self.url.get().strip()
         self.loaded = False
         self.tree.delete(*self.tree.get_children())
@@ -218,6 +355,11 @@ class VideoApp(tk.Tk):
             return
         selected = set(self.tree.selection())
         episodes = [ep for ep in self.episodes if str(ep.number) in selected]
+        folder = Path(self.destination.get()).expanduser().resolve()
+        updating = self.update_folder is not None and folder == self.update_folder
+        if updating:
+            completed = completed_episode_ids(folder)
+            episodes = [ep for ep in episodes if ep.url.rsplit('/', 1)[-1] not in completed]
         if not episodes:
             messagebox.showinfo("選取集數", "請先選取要下載的集數。", parent=self)
             return
@@ -231,8 +373,7 @@ class VideoApp(tk.Tk):
             self.append_log(str(exc))
             self.status.set("缺少下載套件，尚未開始下載。")
             return
-        folder = Path(self.destination.get()).expanduser().resolve()
-        if self.series:
+        if self.series and not updating:
             folder /= f"{safe_name(self.series.title)} [{self.series.id}]"
         self.last_folder = folder
         for ep in episodes:
@@ -241,6 +382,8 @@ class VideoApp(tk.Tk):
         self.status.set("正在下載所選集數…")
 
         def job():
+            if self.series:
+                save_series_source(self.series, folder)
             failures = 0
             for position, ep in enumerate(episodes, 1):
                 if self.cancel.is_set():
@@ -290,7 +433,13 @@ class VideoApp(tk.Tk):
         try:
             for _ in range(200):
                 kind, *values = self.events.get_nowait()
-                if kind == "catalog":
+                if kind == "batch_catalog":
+                    folders = values[0]
+                    self.tree.delete(*self.tree.get_children())
+                    for index, folder in enumerate(folders, 1):
+                        self.tree.insert("", "end", iid=str(index), values=(index, folder.name, "等待中"))
+                    self.caption.set(f"批量更新 · {len(folders)} 部劇集")
+                elif kind == "catalog":
                     self.series, self.episodes, title = values
                     self.tree.delete(*self.tree.get_children())
                     for ep in self.episodes:
@@ -298,6 +447,26 @@ class VideoApp(tk.Tk):
                     self.loaded = True
                     self.caption.set(f"{title} · {len(self.episodes)} 集")
                     self.status.set("集數已載入，請選取要下載的集數。")
+                elif kind == "update_catalog":
+                    self.series, folder, completed = values
+                    self.url.set(f"https://rouvb1.xyz/s/{self.series.id}")
+                    self.update_folder = folder
+                    self.destination.set(str(folder))
+                    self.last_folder = folder
+                    self.episodes = self.series.episodes
+                    self.tree.delete(*self.tree.get_children())
+                    missing = []
+                    for ep in self.episodes:
+                        exists = ep.url.rsplit('/', 1)[-1] in completed
+                        self.tree.insert("", "end", iid=str(ep.number),
+                                         values=(ep.number, ep.title, "已下載" if exists else "尚未下載"))
+                        if not exists:
+                            missing.append(str(ep.number))
+                    self.tree.selection_set(missing)
+                    self.loaded = True
+                    self.caption.set(f"{self.series.title} · {len(self.episodes)} 集")
+                    self.status.set(f"發現 {len(missing)} 集待補下載。" if missing else "已是最新，沒有缺少的集數。")
+                    self.pending_update = bool(missing)
                 elif kind == "episode":
                     self.tree.set(str(values[0]), "state", values[1])
                 elif kind == "progress":
@@ -314,12 +483,17 @@ class VideoApp(tk.Tk):
                         messagebox.showerror("工作失敗", values[0], parent=self)
                 elif kind == "done":
                     for iid in self.tree.get_children():
-                        if self.tree.set(iid, "state") in ("等待中", "下載中"):
+                        if (self.tree.set(iid, "state") in ("等待中", "下載中", "檢查中") or
+                                self.tree.set(iid, "state").startswith("下載 ")):
                             self.tree.set(iid, "state", "未完成")
                     self.set_busy(False)
                     if self.closing:
                         self.destroy()
                         return
+                    if self.pending_update:
+                        self.pending_update = False
+                        if not self.cancel.is_set():
+                            self.download()
         except queue.Empty:
             pass
         self.poll_timer = self.after(100, self.poll)
@@ -335,6 +509,23 @@ class VideoApp(tk.Tk):
             os.startfile(str(folder))
         else:
             messagebox.showinfo("下載資料夾", "尚未建立下載資料夾。", parent=self)
+
+    def open_player(self):
+        if importlib.util.find_spec('PySide6') is None:
+            messagebox.showerror('缺少播放器套件',
+                                 f'請先執行：\n"{sys.executable}" -m pip install -r requirements-player.txt', parent=self)
+            return
+        folder = self.last_folder or Path(self.destination.get()).expanduser().resolve()
+        if not self.last_folder and self.series:
+            candidate = folder / f'{safe_name(self.series.title)} [{self.series.id}]'
+            if candidate.is_dir():
+                folder = candidate
+        try:
+            subprocess.Popen([sys.executable, str(Path(__file__).with_name('video_player.py')), str(folder)],
+                             env=dict(os.environ, PYTHONUTF8='1'),
+                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        except OSError as exc:
+            messagebox.showerror('無法開啟播放器', str(exc), parent=self)
 
     def close(self):
         if self.busy:

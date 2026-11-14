@@ -22,6 +22,9 @@ class VideoGuiTests(unittest.TestCase):
         self.app = VideoApp()
         self.app.withdraw()
         self.addCleanup(self.app.destroy)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.app.destination.set(temporary.name)
 
     def finish_work(self):
         deadline = time.monotonic() + 5
@@ -108,6 +111,153 @@ class VideoGuiTests(unittest.TestCase):
             job.assert_not_called()
         self.assertFalse(self.app.busy)
         self.assertEqual(self.app.tree.set('1', 'state'), '尚未下載')
+
+    def test_update_folder_automatically_downloads_only_missing_episodes(self):
+        folder = Path(self.app.destination.get()) / '舊劇名 [series123]'
+        folder.mkdir()
+        (folder / '第一集 [ep1].mp4').write_bytes(b'video')
+        (folder / '第二集 [ep2].mp4.part').write_bytes(b'partial')
+        with patch('video_gui.filedialog.askdirectory', return_value=str(folder)), \
+                patch('video_gui.fetch_page', return_value=SOURCE), \
+                patch('video_gui.run_video_job') as job:
+            self.app.update_series()
+            self.finish_work()
+            self.assertEqual([call.args[0] for call in job.call_args_list],
+                             ['https://rouvb1.xyz/v/ep2', 'https://rouvb1.xyz/v/ep3'])
+            self.assertTrue(all(call.args[1] == folder for call in job.call_args_list))
+        self.assertEqual(self.app.tree.set('1', 'state'), '已下載')
+        self.assertEqual(self.app.tree.set('3', 'state'), '完成')
+        self.assertTrue((folder / '.video-series.json').is_file())
+
+    def test_update_all_current_does_not_start_downloader(self):
+        folder = Path(self.app.destination.get()) / '劇集 [series123]'
+        folder.mkdir()
+        for number in (1, 2, 3):
+            (folder / f'影片 [ep{number}].mp4').write_bytes(b'video')
+        with patch('video_gui.filedialog.askdirectory', return_value=str(folder)), \
+                patch('video_gui.fetch_page', return_value=SOURCE), \
+                patch('video_gui.run_video_job') as job:
+            self.app.update_series()
+            self.finish_work()
+            job.assert_not_called()
+        self.assertIn('已是最新', self.app.status.get())
+
+    def test_update_unknown_folder_reports_error(self):
+        with patch('video_gui.filedialog.askdirectory', return_value=self.app.destination.get()), \
+                patch('video_gui.messagebox.showerror') as dialog, \
+                patch('video_gui.fetch_page') as fetch:
+            self.app.update_series()
+            self.finish_work()
+            dialog.assert_called_once()
+            fetch.assert_not_called()
+        self.assertFalse(self.app.loaded)
+
+    def batch_folder(self, name, completed=()):
+        folder = Path(self.app.destination.get()) / name
+        folder.mkdir()
+        for number in completed:
+            (folder / f'影片 [ep{number}].mp4').write_bytes(b'video')
+        return folder
+
+    def test_batch_updates_missing_and_latest_and_continues_bad_source(self):
+        bad = self.batch_folder('A [broken]')
+        (bad / '.video-series.json').write_text('{bad', encoding='utf-8')
+        latest = self.batch_folder('B [latest]', (1, 2, 3))
+        missing = self.batch_folder('C [missing]', (1,))
+        self.batch_folder('其他資料夾')
+
+        def fetch(url):
+            return SOURCE.replace('series123', url.rsplit('/', 1)[-1])
+
+        with patch('video_gui.filedialog.askdirectory', return_value=self.app.destination.get()), \
+                patch('video_gui.fetch_page', side_effect=fetch) as page, \
+                patch('video_gui.run_video_job') as download:
+            self.app.update_all_series()
+            self.finish_work()
+        self.assertEqual(page.call_count, 2)
+        self.assertEqual([call.args[0] for call in download.call_args_list],
+                         ['https://rouvb1.xyz/v/ep2', 'https://rouvb1.xyz/v/ep3'])
+        self.assertTrue(all(call.args[1] == missing for call in download.call_args_list))
+        self.assertEqual(self.app.tree.get_children(), ('1', '2', '3'))
+        self.assertEqual(self.app.tree.set('1', 'state'), '失敗')
+        self.assertEqual(self.app.tree.set('2', 'state'), '已是最新')
+        self.assertEqual(self.app.tree.set('3', 'state'), '補齊 2 集')
+        self.assertIn('1 部失敗；共補下載 2 集', self.app.status.get())
+        self.assertEqual(self.app.last_folder, missing.parent)
+        self.assertFalse(self.app.loaded)
+        self.assertTrue((latest / '.video-series.json').exists())
+
+    def test_batch_episode_failure_continues_remaining_episodes_and_series(self):
+        self.batch_folder('A [series123]', (1,))
+        self.batch_folder('B [series456]', (1, 2))
+        with patch('video_gui.filedialog.askdirectory', return_value=self.app.destination.get()), \
+                patch('video_gui.fetch_page', side_effect=lambda url: SOURCE.replace(
+                    'series123', url.rsplit('/', 1)[-1])), \
+                patch('video_gui.run_video_job', side_effect=[RuntimeError('下載失敗'), None, None]) as download:
+            self.app.update_all_series()
+            self.finish_work()
+        self.assertEqual(download.call_count, 3)
+        self.assertEqual(self.app.tree.set('1', 'state'), '1 集失敗')
+        self.assertEqual(self.app.tree.set('2', 'state'), '補齊 1 集')
+        self.assertIn('共補下載 2 集', self.app.status.get())
+
+    def test_batch_cancel_stops_before_next_series(self):
+        self.batch_folder('A [series123]')
+        self.batch_folder('B [series456]')
+        started = threading.Event()
+
+        def download(url, output, cancel, on_line):
+            started.set()
+            cancel.wait(2)
+            raise VideoCancelled()
+
+        with patch('video_gui.filedialog.askdirectory', return_value=self.app.destination.get()), \
+                patch('video_gui.fetch_page', return_value=SOURCE) as fetch, \
+                patch('video_gui.run_video_job', side_effect=download) as job:
+            self.app.update_all_series()
+            self.assertTrue(started.wait(2))
+            self.app.stop()
+            self.finish_work()
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(job.call_count, 1)
+        self.assertEqual(self.app.tree.set('1', 'state'), '已取消')
+        self.assertEqual(self.app.tree.set('2', 'state'), '未完成')
+        self.assertIn('已取消', self.app.status.get())
+
+    def test_batch_empty_folder_does_not_download(self):
+        self.batch_folder('無來源資料夾')
+        with patch('video_gui.filedialog.askdirectory', return_value=self.app.destination.get()), \
+                patch('video_gui.run_video_job') as download:
+            self.app.update_all_series()
+            self.finish_work()
+        download.assert_not_called()
+        self.assertIn('找不到可更新的劇集', self.app.status.get())
+
+    def test_batch_cancel_folder_picker_preserves_catalog(self):
+        self.load_series()
+        with patch('video_gui.filedialog.askdirectory', return_value=''):
+            self.app.update_all_series()
+        self.assertTrue(self.app.loaded)
+        self.assertEqual(self.app.tree.get_children(), ('1', '2', '3'))
+
+    def test_open_player_uses_downloaded_series_folder(self):
+        folder = self.batch_folder('劇集 [series123]')
+        self.app.last_folder = folder
+        with patch('video_gui.importlib.util.find_spec', return_value=object()), \
+                patch('video_gui.subprocess.Popen') as process:
+            self.app.open_player()
+        command = process.call_args.args[0]
+        self.assertEqual(command[0], sys.executable)
+        self.assertTrue(command[1].endswith('video_player.py'))
+        self.assertEqual(command[2], str(folder))
+
+    def test_open_player_reports_missing_dependency_without_launching(self):
+        with patch('video_gui.importlib.util.find_spec', return_value=None), \
+                patch('video_gui.messagebox.showerror') as dialog, \
+                patch('video_gui.subprocess.Popen') as process:
+            self.app.open_player()
+        dialog.assert_called_once()
+        process.assert_not_called()
 
 
 class VideoProcessTests(unittest.TestCase):

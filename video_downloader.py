@@ -192,11 +192,72 @@ def fetch_video(url: str) -> Video:
     return parse_video(fetch_page(url), url)
 
 
-def download_series(series: Series, output: Path, ffmpeg: str | None = None) -> int:
-    folder = output / f"{safe_name(series.title)} [{series.id}]"
+SERIES_METADATA = ".video-series.json"
+
+
+def find_series_folders(root: Path) -> list[Path]:
+    """Inspect direct children only, including damaged sources for error reporting."""
+    if not root.is_dir():
+        raise ValueError("請選擇包含劇集資料夾的影片總資料夾。")
+    return sorted((folder for folder in root.iterdir() if folder.is_dir() and
+                   ((folder / SERIES_METADATA).exists() or
+                    re.search(r"\[([A-Za-z0-9_-]+)\]$", folder.name))),
+                  key=lambda folder: folder.name.casefold())
+
+
+def save_series_source(series: Series, folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / SERIES_METADATA
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps({"url": f"https://rouvb1.xyz/s/{series.id}",
+                                     "title": series.title,
+                                     "episodes": [{"number": ep.number, "title": ep.title,
+                                                   "url": ep.url} for ep in series.episodes]},
+                                    ensure_ascii=False), encoding="utf-8")
+    temporary.replace(target)
+
+
+def series_url_from_folder(folder: Path) -> str:
+    if not folder.is_dir():
+        raise ValueError("請選擇已下載的劇集資料夾。")
+    metadata = folder / SERIES_METADATA
+    if metadata.exists():
+        try:
+            url = normalize_url(json.loads(metadata.read_text(encoding="utf-8"))["url"])
+            if "/s/" not in url:
+                raise ValueError("not a series")
+            return url
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("劇集來源記錄損壞，請重新貼上劇集網址下載以建立記錄。") from exc
+    # Older versions already included the series ID in the folder name.
+    match = re.search(r"\[([A-Za-z0-9_-]+)\]$", folder.name)
+    if not match:
+        raise ValueError("無法辨識劇集來源，請選擇「劇集名稱 [劇集ID]」資料夾，或先以劇集網址下載。")
+    return normalize_url(f"https://rouvb1.xyz/s/{match[1]}")
+
+
+def completed_episode_ids(folder: Path) -> set[str]:
+    """Only final, nonempty MP4s count; partial and fragment files do not."""
+    completed = set()
+    if folder.is_dir():
+        for file in folder.iterdir():
+            match = re.search(r"\[([A-Za-z0-9_-]+)\]\.mp4$", file.name, re.IGNORECASE)
+            if match and file.is_file() and file.stat().st_size > 0:
+                completed.add(match[1])
+    return completed
+
+
+def download_series(series: Series, output: Path, ffmpeg: str | None = None,
+                    *, folder: Path | None = None) -> int:
+    folder = folder if folder is not None else output / f"{safe_name(series.title)} [{series.id}]"
+    save_series_source(series, folder)
+    completed = completed_episode_ids(folder)
     failures = []
     for index, episode in enumerate(series.episodes, 1):
         print(f"\n[{index}/{len(series.episodes)}] 第 {episode.number} 集：{episode.title}", flush=True)
+        if episode.url.rsplit('/', 1)[-1] in completed:
+            print("已下載，略過。", flush=True)
+            continue
         try:
             # Refresh each public playback URL immediately before downloading.
             download_video(fetch_video(episode.url), folder, ffmpeg)
@@ -263,9 +324,13 @@ def main(argv=None) -> int:
                         help="儲存資料夾（預設：專案的 downloads/videos）")
     parser.add_argument("--info", action="store_true", help="只檢查影片資訊，不下載")
     parser.add_argument("--ffmpeg", help="指定 ffmpeg.exe 路徑")
+    parser.add_argument("--update", type=Path, help="選擇已下載的劇集資料夾，補下載缺少的集數")
     args = parser.parse_args(argv)
+    if args.update and args.url:
+        parser.error("--update 與影片網址請擇一使用")
     try:
-        url = normalize_url(args.url or input("請貼上單集或劇集網址：").strip())
+        url = (series_url_from_folder(args.update) if args.update else
+               normalize_url(args.url or input("請貼上單集或劇集網址：").strip()))
         print("正在取得影片資訊…", flush=True)
         if urlsplit(url).path.split('/')[1] == 's':
             series = parse_series(fetch_page(url), url)
@@ -274,6 +339,8 @@ def main(argv=None) -> int:
                 for episode in series.episodes:
                     print(f"第 {episode.number} 集：{episode.title}\n  {episode.url}")
                 return 0
+            if args.update:
+                return download_series(series, args.output, args.ffmpeg, folder=args.update)
             return download_series(series, args.output, args.ffmpeg)
         video = fetch_video(url)
         print(f"影片：{video.title}\nID：{video.id}", flush=True)
