@@ -1,9 +1,14 @@
-"""Parse rouman5's public HTML without executing page scripts."""
+"""Parse the manga site's public HTML without executing page scripts."""
 from dataclasses import dataclass
 from html.parser import HTMLParser
 import json
 import re
 from urllib.parse import urljoin, urlsplit
+
+
+SITE_HOST = "roum29.xyz"
+LEGACY_SITE_HOST = "rouman5.com"
+BOOK_HOSTS = {SITE_HOST, f"www.{SITE_HOST}", LEGACY_SITE_HOST, f"www.{LEGACY_SITE_HOST}"}
 
 
 class SiteError(ValueError):
@@ -28,10 +33,9 @@ class Book:
 def book_url(value: str) -> str:
     parts = urlsplit(value.strip())
     match = re.fullmatch(r"/books/([A-Za-z0-9_-]+)(?:/\d+)?/?", parts.path)
-    if (parts.scheme != "https" or parts.netloc.lower() not in
-            {"rouman5.com", "www.rouman5.com"} or not match):
-        raise SiteError("請輸入 rouman5.com 的 HTTPS 作品或章節網址。")
-    return f"https://rouman5.com/books/{match[1]}"
+    if parts.scheme != "https" or parts.netloc.lower() not in BOOK_HOSTS or not match:
+        raise SiteError(f"請輸入 {SITE_HOST} 的 HTTPS 作品或章節網址。")
+    return f"https://{SITE_HOST}/books/{match[1]}"
 
 
 class CatalogParser(HTMLParser):

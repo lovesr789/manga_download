@@ -6,10 +6,11 @@ from pathlib import Path
 import re
 import threading
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from .reader import write_index, write_reader
-from .site import Book, Chapter, SiteError, book_url, parse_catalog, parse_images
+from .site import SITE_HOST, Book, Chapter, SiteError, book_url, parse_catalog, parse_images
 
 
 class Cancelled(Exception):
@@ -113,17 +114,97 @@ def book_folder(root: Path, book: Book) -> Path:
     return root / f"{safe_name(book.title)} [{book.id}]"
 
 
-def download_chapter(client: Client, book: Book, chapter: Chapter, root: Path, progress) -> Path:
+BOOK_METADATA = ".manga-book.json"
+
+
+def read_manifest(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def chapter_source(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        base = book_url(value)
+        suffix = urlsplit(value).path.rstrip('/')[len(urlsplit(base).path):]
+        return base + suffix if re.fullmatch(r'/\d+', suffix) else None
+    except ValueError:
+        return None
+
+
+def book_url_from_folder(folder: Path) -> str:
+    if not folder.is_dir():
+        raise SiteError("請選擇已下載的作品資料夾。")
+    if (folder / "manifest.json").is_file():
+        raise SiteError("這是單一章節資料夾，請選擇上一層的作品資料夾。")
+    metadata = folder / BOOK_METADATA
+    sources = set()
+    if metadata.exists():
+        try:
+            sources.add(book_url(json.loads(metadata.read_text(encoding="utf-8"))["url"]))
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise SiteError("作品來源記錄損壞，請重新以作品網址下載以建立記錄。") from exc
+    for child in folder.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            source = chapter_source(read_manifest(child / "manifest.json").get("chapter_url"))
+            if source:
+                sources.add(book_url(source))
+    if len(sources) > 1:
+        raise SiteError("資料夾內含有不同作品的來源，請選擇單一作品資料夾。")
+    if sources:
+        return sources.pop()
+    match = re.search(r'\[([A-Za-z0-9_-]+)\]$', folder.name)
+    if match:
+        return book_url(f"https://{SITE_HOST}/books/{match[1]}")
+    raise SiteError("無法辨識作品來源，請選擇含章節記錄或「作品名稱 [作品ID]」的資料夾。")
+
+
+def save_book_source(folder: Path, book: Book):
+    folder.mkdir(parents=True, exist_ok=True)
+    atomic_json(folder / BOOK_METADATA, {"url": book.url, "title": book.title})
+
+
+def chapter_folder(parent: Path, chapter: Chapter) -> Path:
+    """Reuse folders by chapter source, including changed titles and renamed folders."""
+    wanted = chapter_source(chapter.url)
+    if not wanted:
+        raise SiteError("無法辨識章節來源。")
+    expected = parent / f"{chapter.index + 1:04d}_{safe_name(chapter.title)}"
+    matches = []
+    if parent.is_dir():
+        for child in parent.iterdir():
+            if not child.is_dir() or child.is_symlink():
+                continue
+            source = chapter_source(read_manifest(child / "manifest.json").get("chapter_url"))
+            if source == wanted:
+                matches.append(child)
+            elif not source and child.name.startswith(f"{chapter.index + 1:04d}_"):
+                matches.append(child)
+    if len(matches) > 1:
+        raise SiteError(f"第 {chapter.index + 1} 章有多個資料夾，請先整理重複章節再更新。")
+    if matches:
+        return matches[0]
+    if expected.exists():
+        raise SiteError("章節資料夾與來源不符，請先確認資料夾內容。")
+    return expected
+
+
+def download_chapter(client: Client, book: Book, chapter: Chapter, root: Path, progress,
+                     *, parent: Path | None = None) -> Path:
+    client.check()
     urls = client.images(chapter)
-    parent = book_folder(root, book)
-    folder = parent / f"{chapter.index + 1:04d}_{safe_name(chapter.title)}"
+    client.check()
+    parent = parent if parent is not None else book_folder(root, book)
+    save_book_source(parent, book)
+    folder = chapter_folder(parent, chapter)
     folder.mkdir(parents=True, exist_ok=True)
     manifest_path = folder / "manifest.json"
-    try:
-        old = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if not isinstance(old, dict) or old.get("chapter_url") != chapter.url:
-            old = {}
-    except (OSError, ValueError):
+    old = read_manifest(manifest_path)
+    if chapter_source(old.get("chapter_url")) != chapter_source(chapter.url):
         old = {}
     previous = old.get("pages", {})
     if not isinstance(previous, dict):

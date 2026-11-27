@@ -12,7 +12,7 @@ from manga_downloader.reader import write_reader
 from manga_downloader.site import Book, Chapter, SiteError, book_url, parse_catalog, parse_images
 
 
-BASE = "https://rouman5.com/books/test-id"
+BASE = "https://roum29.xyz/books/test-id"
 CHAPTER = Chapter(9, "章節 / 十", BASE + "/9")
 BOOK = Book("test-id", "測試作品", BASE, (CHAPTER,))
 URLS = ("https://cdn.example/z.jpg", "https://cdn.example/a.png")
@@ -39,8 +39,10 @@ class FakeClient(Client):
 class ParserTests(unittest.TestCase):
     def test_url_normalization_and_rejection(self):
         self.assertEqual(book_url(BASE + "/9?test=1#x"), BASE)
-        for url in ("http://rouman5.com/books/test", "https://rouman5.com.evil/books/id",
-                    "https://rouman5.com@evil/books/id", "https://rouman5.com/books/../id"):
+        self.assertEqual(book_url("https://www.roum29.xyz/books/test-id/9"), BASE)
+        self.assertEqual(book_url("https://rouman5.com/books/test-id/9"), BASE)
+        for url in ("http://roum29.xyz/books/test", "https://roum29.xyz.evil/books/id",
+                    "https://roum29.xyz@evil/books/id", "https://roum29.xyz/books/../id"):
             with self.assertRaises(SiteError):
                 book_url(url)
 
@@ -112,6 +114,17 @@ class DownloadTests(unittest.TestCase):
         folder = self.download()
         self.assertEqual(self.client.downloads, [URLS[1]])
         self.assertTrue(json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))['complete'])
+
+    def test_resume_after_site_domain_change(self):
+        folder = self.download()
+        manifest = folder / 'manifest.json'
+        data = json.loads(manifest.read_text(encoding='utf-8'))
+        data['chapter_url'] = 'https://rouman5.com/books/test-id/9'
+        manifest.write_text(json.dumps(data), encoding='utf-8')
+        self.client.downloads.clear()
+        self.download()
+        self.assertEqual(self.client.downloads, [])
+        self.assertEqual(json.loads(manifest.read_text(encoding='utf-8'))['chapter_url'], CHAPTER.url)
 
     def test_invalid_response_not_committed(self):
         def invalid(url, referer, target):

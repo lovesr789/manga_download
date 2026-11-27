@@ -5,7 +5,9 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from .download import Cancelled, Client, book_folder, download_chapter
+from .download import (Cancelled, Client, book_folder, book_url_from_folder,
+                       download_chapter, save_book_source)
+from .site import SITE_HOST
 
 
 class App(tk.Tk):
@@ -15,12 +17,13 @@ class App(tk.Tk):
         self.geometry("960x730")
         self.minsize(760, 580)
         self.book = None
+        self.update_folder = None
         self.busy = False
         self.cancel = threading.Event()
         self.events = queue.Queue()
         self.url = tk.StringVar()
         self.destination = tk.StringVar(value=str(Path.cwd() / "downloads"))
-        self.status = tk.StringVar(value="貼上 rouman5.com 作品或章節網址，取得目錄。")
+        self.status = tk.StringVar(value=f"貼上 {SITE_HOST} 作品或章節網址，取得目錄。")
         self.caption = tk.StringVar(value="尚未載入作品")
         self.total_progress = tk.StringVar(value="")
         style = ttk.Style(self)
@@ -45,6 +48,8 @@ class App(tk.Tk):
         self.path_entry.pack(side="left", fill="x", expand=True)
         self.browse_button = ttk.Button(row, text="選擇資料夾", command=self.browse)
         self.browse_button.pack(side="left", padx=(8, 0))
+        self.update_button = ttk.Button(frame, text="更新已下載作品", command=self.update_book)
+        self.update_button.pack(anchor="w", pady=(0, 10))
         ttk.Label(frame, textvariable=self.caption, wraplength=850).pack(anchor="w", pady=(0, 8))
         table = ttk.Frame(frame)
         table.pack(fill="both", expand=True)
@@ -80,7 +85,13 @@ class App(tk.Tk):
         ttk.Button(row, text="開啟本機閱讀器", command=self.open_reader).pack(side="left", padx=8)
         ttk.Button(row, text="選擇圖片資料夾閱讀", command=self.choose_reader).pack(side="left")
         self.protocol("WM_DELETE_WINDOW", self.close)
-        self.after(100, self.poll)
+        self.url.trace_add("write", self.invalidate)
+        self.poll_timer = self.after(100, self.poll)
+
+    def invalidate(self, *_):
+        self.book = None
+        self.update_folder = None
+        self.caption.set("網址已變更，請重新取得目錄。")
 
     def browse(self):
         folder = filedialog.askdirectory(initialdir=self.destination.get())
@@ -97,7 +108,7 @@ class App(tk.Tk):
 
     def set_busy(self, value):
         self.busy = value
-        for widget in (self.load_button, self.url_entry, self.path_entry, self.browse_button,
+        for widget in (self.load_button, self.update_button, self.url_entry, self.path_entry, self.browse_button,
                        self.start_button, self.all_button, self.none_button):
             widget.configure(state="disabled" if value else "normal")
         self.cancel_button.configure(state="normal" if value else "disabled")
@@ -119,6 +130,8 @@ class App(tk.Tk):
     def load(self):
         if self.busy:
             return
+        self.book = None
+        self.update_folder = None
         url = self.url.get().strip()
         self.status.set("正在取得作品目錄…")
         self.progress["value"] = 0
@@ -126,6 +139,33 @@ class App(tk.Tk):
         def job(client):
             book = client.catalog(url)
             self.events.put(("book", book))
+        self.run(job)
+
+    def update_book(self):
+        if self.busy:
+            return
+        selected = filedialog.askdirectory(title="選擇要更新的漫畫作品資料夾",
+                                           initialdir=self.destination.get())
+        if not selected:
+            return
+        folder = Path(selected).expanduser().resolve()
+        self.book = None
+        self.update_folder = None
+        self.tree.delete(*self.tree.get_children())
+        self.caption.set("正在檢查作品更新…")
+        self.status.set("正在取得最新目錄，接著檢查並補齊各章圖片…")
+        self.progress["value"] = 0
+        self.total_progress.set("")
+
+        def job(client):
+            url = book_url_from_folder(folder)
+            client.check()
+            book = client.catalog(url)
+            client.check()
+            save_book_source(folder, book)
+            self.events.put(("book", book, folder))
+            self.download_chapters(client, book, book.chapters, folder.parent,
+                                   parent=folder, updating=True)
         self.run(job)
 
     def download(self):
@@ -140,33 +180,52 @@ class App(tk.Tk):
             messagebox.showerror("儲存位置", "請選擇下載資料夾。")
             return
         root = Path(self.destination.get()).expanduser().resolve()
+        parent = self.update_folder if root == self.update_folder else None
         book = self.book
         for chapter in chapters:
             self.tree.set(str(chapter.index), "state", "等待中")
         self.progress["value"] = 0
         self.status.set("開始下載…")
         def job(client):
-            failures = 0
-            for position, chapter in enumerate(chapters, 1):
-                client.check()
-                self.events.put(("chapter", chapter.index, "下載中"))
-                try:
-                    def progress(current, total, text):
-                        self.events.put(("progress", current / total * 100,
-                                         f"章節 {position}/{len(chapters)} · 圖片 {current}/{total}",
-                                         f"{chapter.title} · {text}"))
-                    download_chapter(client, book, chapter, root, progress)
-                    self.events.put(("chapter", chapter.index, "完成"))
-                    self.events.put(("log", f"完成：{chapter.title}"))
-                except Cancelled:
-                    self.events.put(("chapter", chapter.index, "已取消"))
-                    raise
-                except Exception as exc:
-                    failures += 1
-                    self.events.put(("chapter", chapter.index, "失敗"))
-                    self.events.put(("log", f"失敗：{chapter.title}：{exc}"))
-            self.events.put(("status", f"下載結束：{len(chapters) - failures} 章完成，{failures} 章失敗。"))
+            self.download_chapters(client, book, chapters, root, parent=parent)
         self.run(job)
+
+    def download_chapters(self, client, book, chapters, root, *, parent=None, updating=False):
+        failures = updated = 0
+        for position, chapter in enumerate(chapters, 1):
+            client.check()
+            self.events.put(("chapter", chapter.index, "檢查中" if updating else "下載中"))
+            downloaded = False
+            try:
+                def progress(current, total, text):
+                    nonlocal downloaded
+                    downloaded = downloaded or text.startswith("已下載：")
+                    self.events.put(("progress", (position - 1 + current / total) / len(chapters) * 100,
+                                     f"章節 {position}/{len(chapters)} · 圖片 {current}/{total}",
+                                     f"{chapter.title} · {text}"))
+                if parent is None:
+                    download_chapter(client, book, chapter, root, progress)
+                else:
+                    download_chapter(client, book, chapter, root, progress, parent=parent)
+                updated += int(downloaded)
+                state = "已完整" if updating and not downloaded else "完成"
+                self.events.put(("chapter", chapter.index, state))
+                self.events.put(("log", f"{state}：{chapter.title}"))
+            except Cancelled:
+                self.events.put(("chapter", chapter.index, "已取消"))
+                raise
+            except Exception as exc:
+                failures += 1
+                self.events.put(("chapter", chapter.index, "失敗"))
+                self.events.put(("log", f"失敗：{chapter.title}：{exc}"))
+            self.events.put(("progress", position / len(chapters) * 100,
+                             f"已處理 {position}/{len(chapters)} 章", f"已處理：{chapter.title}"))
+        if updating:
+            text = ("已是最新，所有章節圖片均完整。" if not updated and not failures else
+                    f"更新結束：{updated} 章新增或補齊，{len(chapters) - updated - failures} 章已完整，{failures} 章失敗。")
+        else:
+            text = f"下載結束：{len(chapters) - failures} 章完成，{failures} 章失敗。"
+        self.events.put(("status", text))
 
     def stop(self):
         self.cancel.set()
@@ -175,10 +234,14 @@ class App(tk.Tk):
 
     def poll(self):
         try:
-            while True:
+            for _ in range(200):
                 event = self.events.get_nowait()
                 kind, *values = event
                 if kind == "book":
+                    if len(values) > 1:
+                        self.url.set(values[0].url)
+                        self.update_folder = values[1]
+                        self.destination.set(str(values[1]))
                     self.book = values[0]
                     self.tree.delete(*self.tree.get_children())
                     for chapter in self.book.chapters:
@@ -202,15 +265,22 @@ class App(tk.Tk):
                     messagebox.showerror("工作失敗", values[0])
                 elif kind == "done":
                     for iid in self.tree.get_children():
-                        if self.tree.set(iid, "state") in ("等待中", "下載中"):
+                        if self.tree.set(iid, "state") in ("等待中", "下載中", "檢查中"):
                             self.tree.set(iid, "state", "未完成")
                     self.set_busy(False)
         except queue.Empty:
             pass
-        self.after(100, self.poll)
+        self.poll_timer = self.after(100, self.poll)
+
+    def destroy(self):
+        if hasattr(self, "poll_timer"):
+            self.after_cancel(self.poll_timer)
+        super().destroy()
 
     def output_folder(self):
         root = Path(self.destination.get()).expanduser().resolve()
+        if root == self.update_folder:
+            return root
         return book_folder(root, self.book) if self.book else root
 
     def open_folder(self):
