@@ -129,7 +129,7 @@ class DesktopReader(tk.Toplevel):
         self.mode = tk.StringVar(value='兩張合併')
         self.sizing = tk.StringVar(value='原圖寬度')
         self.seconds = tk.StringVar(value='5')
-        self.speed = tk.DoubleVar(value=60)
+        self.speed = tk.DoubleVar(value=80)
         self.status = tk.StringVar(value='選擇本機圖片資料夾開始閱讀。')
         self.progress = tk.StringVar()
         self.resize_job = None
