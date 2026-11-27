@@ -9,6 +9,23 @@ from manga_downloader.desktop_reader import decode_image, decode_page, group_fra
 
 
 class DesktopReaderTests(unittest.TestCase):
+    def test_subsecond_playback_interval_and_invalid_input(self):
+        class Seconds:
+            value = '0.7'
+
+            def get(self):
+                return self.value
+
+        class Reader:
+            seconds = Seconds()
+
+        reader = Reader()
+        self.assertEqual(DesktopReader.interval(reader), .7)
+        reader.seconds.value = '0'
+        self.assertGreater(DesktopReader.interval(reader), 0)
+        reader.seconds.value = 'invalid'
+        self.assertEqual(DesktopReader.interval(reader), .7)
+
     def test_fixed_pairs_keep_order_and_odd_final_image(self):
         paths = [Path(f'{i:04d}.jpg') for i in range(1, 6)]
         self.assertEqual(pair_pages(paths), [tuple(paths[:2]), tuple(paths[2:4]), (paths[4],)])

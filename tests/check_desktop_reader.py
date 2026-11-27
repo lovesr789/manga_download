@@ -36,6 +36,14 @@ def main():
 
         try:
             wait_for(ready)
+            assert reader.interval() == .7
+            assert reader.speed.get() == 200
+            reader.deiconify()
+            root.update_idletasks()
+            assert reader.viewport.winfo_x() >= reader.sidebar.winfo_width()
+            assert reader.canvas.winfo_y() == 0
+            assert reader.canvas.winfo_height() >= reader.winfo_height() - 2
+            reader.withdraw()
             assert reader.mode.get() == '兩張合併'
             assert reader.page_count() == 2
             assert [p.name for p in reader.page_groups()[0]] == ['0.jpg', '1.jpg']
