@@ -128,13 +128,14 @@ class DesktopReader(tk.Toplevel):
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='local-image')
         self.mode = tk.StringVar(value='兩張合併')
         self.sizing = tk.StringVar(value='原圖寬度')
-        self.seconds = tk.StringVar(value='0.7')
+        self.seconds = tk.StringVar(value='1')
         self.speed = tk.DoubleVar(value=200)
         self.status = tk.StringVar(value='選擇本機圖片資料夾開始閱讀。')
         self.progress = tk.StringVar()
         self.resize_job = None
         self.deadline = 0
         self.scroll_start = 0
+        self.scroll_origin = 0.0
         self.last_tick = time.monotonic()
         self.scroll_position = 0.0
         self.rowconfigure(0, weight=1)
@@ -170,12 +171,13 @@ class DesktopReader(tk.Toplevel):
         settings.columnconfigure(0, weight=1)
         timing = ttk.Frame(settings)
         timing.grid(row=0, column=0, sticky='ew')
-        ttk.Label(timing, text='每張／底部停留').pack(side='left')
+        ttk.Label(timing, text='每頁總時間').pack(side='left')
         ttk.Label(timing, text='秒').pack(side='right')
         interval = ttk.Spinbox(timing, textvariable=self.seconds, from_=0.1, to=300,
                                increment=0.1, width=5)
         interval.pack(side='right', padx=4)
-        ttk.Label(settings, text='捲動速度（最快 200 px/s）').grid(row=1, column=0, sticky='w', pady=(10, 4))
+        ttk.Label(settings, text='捲動速度（自動配合換頁時間）', wraplength=232).grid(
+            row=1, column=0, sticky='w', pady=(10, 4))
         ttk.Scale(settings, variable=self.speed, from_=10, to=200).grid(row=2, column=0, sticky='ew')
         corrections = ttk.Frame(self.sidebar)
         corrections.grid(row=4, column=0, sticky='ew')
@@ -217,7 +219,12 @@ class DesktopReader(tk.Toplevel):
         try:
             return max(0.1, min(300.0, float(self.seconds.get())))
         except ValueError:
-            return 0.7
+            return 1.0
+
+    def start_page_timer(self):
+        self.scroll_start = time.monotonic()
+        self.deadline = self.scroll_start + self.interval()
+        self.scroll_origin = self.scroll_position
 
     def choose_folder(self):
         folder = filedialog.askdirectory(parent=self, title='選擇圖片、作品或下載資料夾')
@@ -345,8 +352,7 @@ class DesktopReader(tk.Toplevel):
             self.canvas.yview_moveto(0)
             self.scroll_position = 0.0
             self.display_key = self.pending_key
-            self.deadline = time.monotonic() + self.interval()
-            self.scroll_start = self.deadline
+            self.start_page_timer()
             self.status.set(' + '.join(p.name for p in self.page_groups()[self.page]))
             if self.page + 1 < self.page_count():
                 self.prefetch_key = self.render_key(self.page + 1)
@@ -387,8 +393,7 @@ class DesktopReader(tk.Toplevel):
             if not self.scrolls_current() or self.canvas.yview()[1] >= .99999:
                 self.show(0)
         self.running = True
-        self.deadline = time.monotonic() + self.interval()
-        self.scroll_start = self.deadline
+        self.start_page_timer()
         self.play.configure(text='暫停')
 
     def scrolls_current(self):
@@ -415,13 +420,18 @@ class DesktopReader(tk.Toplevel):
         if self.future is not None and self.future.done():
             self.finish_render()
         if self.running and not self.loading:
-            if self.scrolls_current() and self.canvas.yview()[1] < .99999:
-                if self.mode.get() == '長圖捲動' or now >= self.scroll_start:
-                    self.scroll_position += float(self.speed.get()) * dt
-                    height = max(1, self.photo.height())
-                    self.canvas.yview_moveto(self.scroll_position / height)
-                self.deadline = now + self.interval()
-            elif now >= self.deadline:
+            if self.scrolls_current():
+                height = max(1, self.photo.height())
+                bottom = max(0, height - self.canvas.winfo_height())
+                # Fit scrolling into this page's time, reserving the last 15% at the bottom.
+                # Long images must not keep pushing the page deadline further into the future.
+                duration = max(.01, (self.deadline - self.scroll_start) * .85)
+                fraction = max(0, min(1, (now - self.scroll_start) / duration))
+                scheduled = self.scroll_origin + (bottom - self.scroll_origin) * fraction
+                self.scroll_position = min(bottom, max(scheduled,
+                    self.scroll_position + float(self.speed.get()) * dt))
+                self.canvas.yview_moveto(self.scroll_position / height)
+            if now >= self.deadline:
                 self.advance()
         self.after(30, self.tick)
 

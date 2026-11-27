@@ -1,7 +1,8 @@
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -24,7 +25,61 @@ class DesktopReaderTests(unittest.TestCase):
         reader.seconds.value = '0'
         self.assertGreater(DesktopReader.interval(reader), 0)
         reader.seconds.value = 'invalid'
-        self.assertEqual(DesktopReader.interval(reader), .7)
+        self.assertEqual(DesktopReader.interval(reader), 1)
+
+    def test_long_page_scrolls_before_advancing_without_extending_deadline(self):
+        canvas = Mock()
+        canvas.winfo_height.return_value = 1000
+        reader = SimpleNamespace(
+            closed=False, last_tick=100, future=None, running=True, loading=False,
+            scroll_start=100, scroll_origin=0, scroll_position=0, deadline=101,
+            photo=SimpleNamespace(height=lambda: 9000), canvas=canvas,
+            speed=SimpleNamespace(get=lambda: 200), scrolls_current=lambda: True,
+            advance=Mock(), after=Mock(), tick=Mock())
+        with patch('manga_downloader.desktop_reader.time.monotonic', return_value=100.2):
+            DesktopReader.tick(reader)
+        self.assertGreater(reader.scroll_position, 0)
+        self.assertLess(reader.scroll_position, 8000)
+        reader.advance.assert_not_called()
+        self.assertEqual(reader.deadline, 101)
+        with patch('manga_downloader.desktop_reader.time.monotonic', return_value=100.9):
+            DesktopReader.tick(reader)
+        self.assertEqual(reader.scroll_position, 8000)
+        reader.advance.assert_not_called()
+        with patch('manga_downloader.desktop_reader.time.monotonic', return_value=101):
+            DesktopReader.tick(reader)
+        reader.advance.assert_called_once()
+
+    def test_short_and_tall_images_use_same_page_time_and_wait_for_loading(self):
+        for height in (500, 12000):
+            with self.subTest(height=height):
+                canvas = Mock()
+                canvas.winfo_height.return_value = 1000
+                reader = SimpleNamespace(
+                    closed=False, last_tick=0, future=None, running=True, loading=False,
+                    scroll_start=0, scroll_origin=0, scroll_position=0, deadline=1,
+                    photo=SimpleNamespace(height=lambda: height), canvas=canvas,
+                    speed=SimpleNamespace(get=lambda: 200), scrolls_current=lambda: True,
+                    advance=Mock(), after=Mock(), tick=Mock())
+                with patch('manga_downloader.desktop_reader.time.monotonic', return_value=.5):
+                    DesktopReader.tick(reader)
+                reader.advance.assert_not_called()
+                with patch('manga_downloader.desktop_reader.time.monotonic', return_value=1):
+                    DesktopReader.tick(reader)
+                reader.advance.assert_called_once()
+                # Changing images must not advance again while the next image is loading.
+                reader.loading = True
+                with patch('manga_downloader.desktop_reader.time.monotonic', return_value=2):
+                    DesktopReader.tick(reader)
+                reader.advance.assert_called_once()
+
+    def test_resume_timer_starts_from_current_scroll_position(self):
+        reader = SimpleNamespace(scroll_position=1234, interval=lambda: 1)
+        with patch('manga_downloader.desktop_reader.time.monotonic', return_value=10):
+            DesktopReader.start_page_timer(reader)
+        self.assertEqual(reader.scroll_start, 10)
+        self.assertEqual(reader.deadline, 11)
+        self.assertEqual(reader.scroll_origin, 1234)
 
     def test_fixed_pairs_keep_order_and_odd_final_image(self):
         paths = [Path(f'{i:04d}.jpg') for i in range(1, 6)]

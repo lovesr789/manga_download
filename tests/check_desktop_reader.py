@@ -36,7 +36,7 @@ def main():
 
         try:
             wait_for(ready)
-            assert reader.interval() == .7
+            assert reader.interval() == 1
             assert reader.speed.get() == 200
             reader.deiconify()
             root.update_idletasks()
@@ -74,11 +74,11 @@ def main():
             wait_for(ready)
             assert reader.photo.height() > reader.canvas.winfo_height()
             reader.toggle()
+            started = time.monotonic()
             wait_for(lambda: reader.canvas.yview()[0] > 0)
-            reader.canvas.yview_moveto(1)
-            reader.sync_scroll()
-            reader.deadline = time.monotonic() - 1
-            wait_for(lambda: reader.page == 1)
+            assert reader.page == 0
+            wait_for(lambda: reader.page == 1, timeout=2)
+            assert .8 <= time.monotonic() - started < 2
             wait_for(ready)
             reader.manual_scroll('moveto', '0.5')
             assert not reader.running
