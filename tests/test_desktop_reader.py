@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from manga_downloader.desktop_reader import decode_image, decode_page, group_fragments, pair_pages, find_chapters, DesktopReader
+from manga_downloader.desktop_reader import decode_image, decode_page, group_fragments, pair_pages, find_chapters, viewport_page, DesktopReader
 
 
 class DesktopReaderTests(unittest.TestCase):
@@ -31,7 +31,7 @@ class DesktopReaderTests(unittest.TestCase):
         canvas = Mock()
         canvas.winfo_height.return_value = 1000
         reader = SimpleNamespace(
-            closed=False, last_tick=100, future=None, running=True, loading=False,
+            closed=False, last_tick=100, future=None, running=True, loading=False, screen=0,
             scroll_start=100, scroll_origin=0, scroll_position=0, deadline=101, next_scroll_draw=100.09,
             photo=SimpleNamespace(height=lambda: 9000), canvas=canvas,
             speed=SimpleNamespace(get=lambda: 200), scrolls_current=lambda: True,
@@ -39,12 +39,12 @@ class DesktopReaderTests(unittest.TestCase):
         with patch('manga_downloader.desktop_reader.time.monotonic', return_value=100.2):
             DesktopReader.tick(reader)
         self.assertGreater(reader.scroll_position, 0)
-        self.assertLess(reader.scroll_position, 8000)
+        self.assertLess(reader.scroll_position, 200)
         reader.advance.assert_not_called()
         self.assertEqual(reader.deadline, 101)
         with patch('manga_downloader.desktop_reader.time.monotonic', return_value=100.9):
             DesktopReader.tick(reader)
-        self.assertEqual(reader.scroll_position, 8000)
+        self.assertEqual(reader.scroll_position, 200)
         reader.advance.assert_not_called()
         with patch('manga_downloader.desktop_reader.time.monotonic', return_value=101):
             DesktopReader.tick(reader)
@@ -56,7 +56,7 @@ class DesktopReaderTests(unittest.TestCase):
                 canvas = Mock()
                 canvas.winfo_height.return_value = 1000
                 reader = SimpleNamespace(
-                    closed=False, last_tick=0, future=None, running=True, loading=False,
+                    closed=False, last_tick=0, future=None, running=True, loading=False, screen=0,
                     scroll_start=0, scroll_origin=0, scroll_position=0, deadline=1, next_scroll_draw=.09,
                     photo=SimpleNamespace(height=lambda: height), canvas=canvas,
                     speed=SimpleNamespace(get=lambda: 200), scrolls_current=lambda: True,
@@ -81,11 +81,46 @@ class DesktopReaderTests(unittest.TestCase):
         self.assertEqual(reader.deadline, 11)
         self.assertEqual(reader.scroll_origin, 1234)
 
+    def test_page_origin_excludes_previous_scroll_distance(self):
+        reader = SimpleNamespace(scroll_position=20, scroll_origin=20, canvas=Mock())
+        DesktopReader.reset_page_scroll(reader)
+        self.assertEqual(reader.scroll_position, 0)
+        self.assertEqual(reader.scroll_origin, 0)
+        reader.canvas.yview_moveto.assert_called_once_with(0)
+
+    def test_viewport_page_anchors_exclude_in_page_scroll(self):
+        self.assertEqual(viewport_page(450, 100, 1), (100, 120, 500, 5))
+        self.assertEqual(viewport_page(450, 100, 2), (200, 220, 500, 5))
+        self.assertEqual(viewport_page(450, 100, 4), (400, 400, 500, 5))
+        canvas = Mock()
+        canvas.winfo_height.return_value = 100
+        reader = SimpleNamespace(photo=SimpleNamespace(height=lambda: 450), canvas=canvas,
+                                 screen_count=lambda: 5, scrolls_current=lambda: True,
+                                 scroll_position=120, start_page_timer=Mock(), update_page_controls=Mock())
+        DesktopReader.show_screen(reader, 2)
+        self.assertEqual(reader.scroll_position, 200)
+        canvas.yview_moveto.assert_called_with(200 / 500)
+        DesktopReader.show_screen(reader, 1)
+        self.assertEqual(reader.scroll_position, 100)
+
+    def test_loaded_page_does_not_receive_previous_frame_scroll(self):
+        reader = SimpleNamespace(
+            closed=False, last_tick=0, future=Mock(), finish_render=Mock(),
+            running=True, loading=False, canvas=Mock(), advance=Mock(),
+            after=Mock(), tick=Mock())
+        reader.future.done.return_value = True
+        with patch('manga_downloader.desktop_reader.time.monotonic', return_value=1):
+            DesktopReader.tick(reader)
+        reader.finish_render.assert_called_once()
+        reader.canvas.yview_moveto.assert_not_called()
+        reader.advance.assert_not_called()
+        self.assertEqual(reader.last_tick, 1)
+
     def test_visible_scroll_steps_are_larger_while_page_deadline_stays_fixed(self):
         canvas = Mock()
         canvas.winfo_height.return_value = 1000
         reader = SimpleNamespace(
-            closed=False, last_tick=0, future=None, running=True, loading=False,
+            closed=False, last_tick=0, future=None, running=True, loading=False, screen=0,
             scroll_start=0, scroll_origin=0, scroll_position=0, deadline=1, next_scroll_draw=.09,
             photo=SimpleNamespace(height=lambda: 9000), canvas=canvas,
             speed=SimpleNamespace(get=lambda: 200), scrolls_current=lambda: True,
@@ -96,13 +131,13 @@ class DesktopReaderTests(unittest.TestCase):
         # Six 30ms ticks produce two larger moves instead of six small moves.
         self.assertEqual(canvas.yview_moveto.call_count, 2)
         positions = [call.args[0] * 9000 for call in canvas.yview_moveto.call_args_list]
-        self.assertGreater(positions[0], 8000 * .03 / .85 * 2.9)
+        self.assertGreater(positions[0], 200 * .03 / .85 * 2.9)
         self.assertGreater(positions[1], positions[0])
         self.assertEqual(reader.deadline, 1)
         reader.advance.assert_not_called()
         with patch('manga_downloader.desktop_reader.time.monotonic', return_value=1):
             DesktopReader.tick(reader)
-        self.assertEqual(canvas.yview_moveto.call_args.args[0], 8000 / 9000)
+        self.assertEqual(canvas.yview_moveto.call_args.args[0], 200 / 9000)
         reader.advance.assert_called_once()
 
     def test_fixed_pairs_keep_order_and_odd_final_image(self):
@@ -203,8 +238,12 @@ class DesktopReaderTests(unittest.TestCase):
             chapters = [(Path('chapter'), ['1.jpg', '2.jpg'])]
             chapter = 0
             page = 0
+            screen = 0
             running = True
             status = Status()
+
+            def screen_count(self):
+                return 1
 
             def page_count(self):
                 return len(self.chapters[self.chapter][1])

@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 from pathlib import Path
+import math
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -13,6 +14,16 @@ from .image_restore import restore_image, source_url
 
 
 SCROLL_STEP_INTERVAL = .09
+
+
+def viewport_page(image_height, viewport_height, index):
+    """Fixed screen anchors; in-page scrolling never changes the next screen's anchor."""
+    viewport_height = max(1, viewport_height)
+    count = max(1, math.ceil(image_height / viewport_height))
+    index = max(0, min(count - 1, index))
+    anchor = index * viewport_height
+    end = max(anchor, min(anchor + viewport_height * .2, image_height - viewport_height))
+    return anchor, end, count * viewport_height, count
 
 
 def find_chapters(folder: Path) -> list[tuple[Path, list[str]]]:
@@ -119,6 +130,9 @@ class DesktopReader(tk.Toplevel):
         self.groups = {}
         self.chapter = 0
         self.page = 0
+        self.screen = 0
+        self.pending_screen = 0
+        self.scroll_height = 1
         self.running = False
         self.loading = False
         self.closed = False
@@ -159,11 +173,11 @@ class DesktopReader(tk.Toplevel):
         controls = ttk.Frame(self.sidebar)
         controls.grid(row=2, column=0, sticky='ew')
         controls.columnconfigure((0, 1), weight=1)
-        self.previous = ttk.Button(controls, text='上一張 ←', command=lambda: self.navigate(-1))
+        self.previous = ttk.Button(controls, text='上一頁 ←', command=lambda: self.navigate(-1))
         self.previous.grid(row=0, column=0, sticky='ew', padx=(0, 4))
         self.play = ttk.Button(controls, text='自動播放', command=self.toggle)
         self.play.grid(row=1, column=0, columnspan=2, sticky='ew', pady=6)
-        self.next = ttk.Button(controls, text='下一張 →', command=lambda: self.navigate(1))
+        self.next = ttk.Button(controls, text='下一頁 →', command=lambda: self.navigate(1))
         self.next.grid(row=0, column=1, sticky='ew')
         ttk.Label(controls, text='閱讀模式').grid(row=2, column=0, sticky='w', pady=6)
         modes = ttk.Combobox(controls, textvariable=self.mode, values=('兩張合併', '合併逐張', '逐張播放', '長圖捲動'),
@@ -231,6 +245,37 @@ class DesktopReader(tk.Toplevel):
         self.scroll_origin = self.scroll_position
         self.next_scroll_draw = self.scroll_start + SCROLL_STEP_INTERVAL
 
+    def reset_page_scroll(self):
+        """Each image has its own origin; scrolling never changes the next page's origin."""
+        self.scroll_position = 0.0
+        self.scroll_origin = 0.0
+        self.screen = 0
+        self.canvas.yview_moveto(0)
+
+    def screen_count(self):
+        if not self.photo or not self.scrolls_current():
+            return 1
+        return viewport_page(self.photo.height(), self.canvas.winfo_height(), 0)[3]
+
+    def show_screen(self, index):
+        count = self.screen_count()
+        self.screen = count - 1 if index < 0 else min(index, count - 1)
+        anchor, _, self.scroll_height, _ = viewport_page(
+            self.photo.height(), self.canvas.winfo_height(), self.screen)
+        self.scroll_position = anchor if self.scrolls_current() else 0
+        self.canvas.yview_moveto(self.scroll_position / self.scroll_height)
+        self.start_page_timer()
+        self.update_page_controls()
+
+    def update_page_controls(self):
+        count = self.screen_count()
+        text = f'{self.page + 1} / {self.page_count()} 張'
+        if count > 1:
+            text += f' · {self.screen + 1} / {count} 頁'
+        self.progress.set(text)
+        self.previous.configure(state='disabled' if self.page == 0 and self.screen == 0 else 'normal')
+        self.next.configure(state='disabled' if self.page == self.page_count() - 1 and self.screen == count - 1 else 'normal')
+
     def choose_folder(self):
         folder = filedialog.askdirectory(parent=self, title='選擇圖片、作品或下載資料夾')
         if folder:
@@ -269,7 +314,11 @@ class DesktopReader(tk.Toplevel):
 
     def navigate(self, direction):
         if self.chapters:
-            self.show(self.page + direction)
+            target = self.screen + direction
+            if not self.loading and 0 <= target < self.screen_count():
+                self.show_screen(target)
+            elif 0 <= self.page + direction < self.page_count():
+                self.show(self.page + direction, screen=-1 if direction < 0 else 0)
 
     def page_groups(self):
         folder, files = self.chapters[self.chapter]
@@ -310,7 +359,7 @@ class DesktopReader(tk.Toplevel):
                 self.mode.get() == '長圖捲動' or (merged and self.sizing.get() != '完整顯示'),
                 self.sizing.get() if merged else '完整顯示')
 
-    def show(self, page):
+    def show(self, page, *, screen=0):
         if not self.chapters:
             return
         try:
@@ -330,6 +379,8 @@ class DesktopReader(tk.Toplevel):
         self.next.configure(state='disabled' if self.page == len(files) - 1 else 'normal')
         self.title(f'{self.chapters[self.chapter][0].name} — 本機圖片閱讀器')
         self.loading = True
+        self.reset_page_scroll()
+        self.pending_screen = screen
         self.canvas.delete('all')
         self.canvas.create_text(30, 30, anchor='nw', fill='white', text='讀取本機圖片…')
         self.pending_key = self.render_key(self.page)
@@ -353,11 +404,11 @@ class DesktopReader(tk.Toplevel):
             self.canvas.delete('all')
             width = self.canvas.winfo_width()
             self.canvas.create_image(width // 2, 0, anchor='n', image=self.photo)
-            self.canvas.configure(scrollregion=(0, 0, width, image.height))
-            self.canvas.yview_moveto(0)
-            self.scroll_position = 0.0
+            self.scroll_height = viewport_page(image.height, self.canvas.winfo_height(), 0)[2]
+            self.canvas.configure(scrollregion=(0, 0, width, self.scroll_height))
+            self.reset_page_scroll()
             self.display_key = self.pending_key
-            self.start_page_timer()
+            self.show_screen(self.pending_screen)
             self.status.set(' + '.join(p.name for p in self.page_groups()[self.page]))
             if self.page + 1 < self.page_count():
                 self.prefetch_key = self.render_key(self.page + 1)
@@ -395,7 +446,7 @@ class DesktopReader(tk.Toplevel):
         if not self.loading and self.display_key is None:
             return
         if self.page == self.page_count() - 1 and self.chapter == len(self.chapters) - 1:
-            if not self.scrolls_current() or self.canvas.yview()[1] >= .99999:
+            if self.screen == self.screen_count() - 1 and (not self.scrolls_current() or self.canvas.yview()[1] >= .99999):
                 self.show(0)
         self.running = True
         self.start_page_timer()
@@ -406,7 +457,9 @@ class DesktopReader(tk.Toplevel):
             self.mode.get() in ('兩張合併', '合併逐張') and self.sizing.get() != '完整顯示')
 
     def advance(self):
-        if self.page + 1 < self.page_count():
+        if self.screen + 1 < self.screen_count():
+            self.show_screen(self.screen + 1)
+        elif self.page + 1 < self.page_count():
             self.show(self.page + 1)
         elif self.chapter + 1 < len(self.chapters) and self.chapters[self.chapter + 1][0].parent == self.chapters[self.chapter][0].parent:
             self.chapter += 1
@@ -424,10 +477,16 @@ class DesktopReader(tk.Toplevel):
         self.last_tick = now
         if self.future is not None and self.future.done():
             self.finish_render()
+            # The elapsed time above belongs to the previous image/loading frame.
+            # Give the new page a clean first frame at its own origin.
+            self.last_tick = time.monotonic()
+            self.after(30, self.tick)
+            return
         if self.running and not self.loading:
             if self.scrolls_current():
                 height = max(1, self.photo.height())
-                bottom = max(0, height - self.canvas.winfo_height())
+                _, bottom, scroll_height, _ = viewport_page(height, self.canvas.winfo_height(), self.screen)
+                bottom = max(self.scroll_origin, bottom)
                 # Fit scrolling into this page's time, reserving the last 15% at the bottom.
                 # Long images must not keep pushing the page deadline further into the future.
                 duration = max(.01, (self.deadline - self.scroll_start) * .85)
@@ -437,7 +496,7 @@ class DesktopReader(tk.Toplevel):
                     self.scroll_position + float(self.speed.get()) * dt))
                 # Accumulate movement into larger visible steps without changing page timing.
                 if now + 1e-9 >= self.next_scroll_draw or now >= self.deadline:
-                    self.canvas.yview_moveto(self.scroll_position / height)
+                    self.canvas.yview_moveto(self.scroll_position / scroll_height)
                     self.next_scroll_draw = now + SCROLL_STEP_INTERVAL
             if now >= self.deadline:
                 self.advance()
@@ -450,7 +509,9 @@ class DesktopReader(tk.Toplevel):
 
     def sync_scroll(self):
         if self.photo:
-            self.scroll_position = self.canvas.yview()[0] * self.photo.height()
+            self.scroll_position = self.canvas.yview()[0] * self.scroll_height
+            self.screen = min(self.screen_count() - 1, int((self.scroll_position + .001) / max(1, self.canvas.winfo_height())))
+            self.update_page_controls()
 
     def wheel(self, event):
         self.pause()

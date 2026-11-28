@@ -77,11 +77,35 @@ def main():
             started = time.monotonic()
             wait_for(lambda: reader.canvas.yview()[0] > 0)
             assert reader.page == 0
-            wait_for(lambda: reader.page == 1, timeout=2)
+            wait_for(lambda: reader.screen == 1, timeout=2)
             assert .8 <= time.monotonic() - started < 2
+            reader.pause()
+            screen_height = reader.canvas.winfo_height()
+            assert reader.page == 0
+            assert reader.scroll_origin == screen_height
+            assert abs(reader.canvas.canvasy(0) - screen_height) <= 1
+            # Scrolling an extra 20% does not add that distance to the next page anchor.
+            reader.manual_scroll('moveto', screen_height * 1.2 / reader.scroll_height)
+            reader.navigate(1)
+            assert reader.screen == 2 and reader.scroll_position == screen_height * 2
+            assert abs(reader.canvas.canvasy(0) - screen_height * 2) <= 1
+            # Advance through the last partial screen without losing the image's bottom.
+            reader.show_screen(reader.screen_count() - 1)
+            assert reader.scroll_position < reader.photo.height()
+            assert reader.scroll_position + screen_height >= reader.photo.height()
+            reader.advance()
             wait_for(ready)
+            assert reader.page == 1
+            assert reader.scroll_position == 0 and reader.canvas.canvasy(0) == 0
             reader.manual_scroll('moveto', '0.5')
             assert not reader.running
+            assert reader.scroll_position > 0
+            reader.show(2)
+            # Reset at the page boundary, including the asynchronous loading period.
+            assert reader.scroll_position == 0 and reader.scroll_origin == 0
+            assert reader.canvas.canvasy(0) == 0
+            wait_for(ready)
+            assert reader.scroll_position == 0 and reader.canvas.canvasy(0) == 0
             # Two chapters, each with two pictures split into four fragments.
             book = folder / 'book'
             for chapter in ('1', '2'):
