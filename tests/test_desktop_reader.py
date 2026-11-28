@@ -32,7 +32,7 @@ class DesktopReaderTests(unittest.TestCase):
         canvas.winfo_height.return_value = 1000
         reader = SimpleNamespace(
             closed=False, last_tick=100, future=None, running=True, loading=False,
-            scroll_start=100, scroll_origin=0, scroll_position=0, deadline=101,
+            scroll_start=100, scroll_origin=0, scroll_position=0, deadline=101, next_scroll_draw=100.09,
             photo=SimpleNamespace(height=lambda: 9000), canvas=canvas,
             speed=SimpleNamespace(get=lambda: 200), scrolls_current=lambda: True,
             advance=Mock(), after=Mock(), tick=Mock())
@@ -57,7 +57,7 @@ class DesktopReaderTests(unittest.TestCase):
                 canvas.winfo_height.return_value = 1000
                 reader = SimpleNamespace(
                     closed=False, last_tick=0, future=None, running=True, loading=False,
-                    scroll_start=0, scroll_origin=0, scroll_position=0, deadline=1,
+                    scroll_start=0, scroll_origin=0, scroll_position=0, deadline=1, next_scroll_draw=.09,
                     photo=SimpleNamespace(height=lambda: height), canvas=canvas,
                     speed=SimpleNamespace(get=lambda: 200), scrolls_current=lambda: True,
                     advance=Mock(), after=Mock(), tick=Mock())
@@ -80,6 +80,30 @@ class DesktopReaderTests(unittest.TestCase):
         self.assertEqual(reader.scroll_start, 10)
         self.assertEqual(reader.deadline, 11)
         self.assertEqual(reader.scroll_origin, 1234)
+
+    def test_visible_scroll_steps_are_larger_while_page_deadline_stays_fixed(self):
+        canvas = Mock()
+        canvas.winfo_height.return_value = 1000
+        reader = SimpleNamespace(
+            closed=False, last_tick=0, future=None, running=True, loading=False,
+            scroll_start=0, scroll_origin=0, scroll_position=0, deadline=1, next_scroll_draw=.09,
+            photo=SimpleNamespace(height=lambda: 9000), canvas=canvas,
+            speed=SimpleNamespace(get=lambda: 200), scrolls_current=lambda: True,
+            advance=Mock(), after=Mock(), tick=Mock())
+        for now in (.03, .06, .09, .12, .15, .18):
+            with patch('manga_downloader.desktop_reader.time.monotonic', return_value=now):
+                DesktopReader.tick(reader)
+        # Six 30ms ticks produce two larger moves instead of six small moves.
+        self.assertEqual(canvas.yview_moveto.call_count, 2)
+        positions = [call.args[0] * 9000 for call in canvas.yview_moveto.call_args_list]
+        self.assertGreater(positions[0], 8000 * .03 / .85 * 2.9)
+        self.assertGreater(positions[1], positions[0])
+        self.assertEqual(reader.deadline, 1)
+        reader.advance.assert_not_called()
+        with patch('manga_downloader.desktop_reader.time.monotonic', return_value=1):
+            DesktopReader.tick(reader)
+        self.assertEqual(canvas.yview_moveto.call_args.args[0], 8000 / 9000)
+        reader.advance.assert_called_once()
 
     def test_fixed_pairs_keep_order_and_odd_final_image(self):
         paths = [Path(f'{i:04d}.jpg') for i in range(1, 6)]

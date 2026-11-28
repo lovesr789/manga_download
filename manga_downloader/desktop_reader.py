@@ -12,6 +12,9 @@ from .reader import local_images, natural_key
 from .image_restore import restore_image, source_url
 
 
+SCROLL_STEP_INTERVAL = .09
+
+
 def find_chapters(folder: Path) -> list[tuple[Path, list[str]]]:
     folder = folder.resolve()
     chapters = []
@@ -136,6 +139,7 @@ class DesktopReader(tk.Toplevel):
         self.deadline = 0
         self.scroll_start = 0
         self.scroll_origin = 0.0
+        self.next_scroll_draw = 0.0
         self.last_tick = time.monotonic()
         self.scroll_position = 0.0
         self.rowconfigure(0, weight=1)
@@ -225,6 +229,7 @@ class DesktopReader(tk.Toplevel):
         self.scroll_start = time.monotonic()
         self.deadline = self.scroll_start + self.interval()
         self.scroll_origin = self.scroll_position
+        self.next_scroll_draw = self.scroll_start + SCROLL_STEP_INTERVAL
 
     def choose_folder(self):
         folder = filedialog.askdirectory(parent=self, title='選擇圖片、作品或下載資料夾')
@@ -430,7 +435,10 @@ class DesktopReader(tk.Toplevel):
                 scheduled = self.scroll_origin + (bottom - self.scroll_origin) * fraction
                 self.scroll_position = min(bottom, max(scheduled,
                     self.scroll_position + float(self.speed.get()) * dt))
-                self.canvas.yview_moveto(self.scroll_position / height)
+                # Accumulate movement into larger visible steps without changing page timing.
+                if now + 1e-9 >= self.next_scroll_draw or now >= self.deadline:
+                    self.canvas.yview_moveto(self.scroll_position / height)
+                    self.next_scroll_draw = now + SCROLL_STEP_INTERVAL
             if now >= self.deadline:
                 self.advance()
         self.after(30, self.tick)
