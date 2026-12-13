@@ -4,6 +4,7 @@ import sys
 import tempfile
 import time
 import tkinter as tk
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PIL import Image
@@ -11,7 +12,8 @@ from manga_downloader.desktop_reader import DesktopReader
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix='desktop-reader-') as temp:
+    with tempfile.TemporaryDirectory(prefix='desktop-reader-') as temp, patch(
+            'manga_downloader.desktop_reader.POSITION_DB', Path(temp) / 'positions.sqlite3'):
         folder = Path(temp)
         for i in range(3):
             Image.new('RGB', (200, 1600), (40 + i * 30, 80, 140)).save(folder / f'{i}.jpg')
@@ -159,7 +161,22 @@ def main():
             reader.deadline = time.monotonic() - 1
             wait_for(lambda: not reader.running)
             assert reader.chapter == 1 and reader.page == 1
-            print('PASS: readable merged width, whole-picture fit, scroll before advancing, manual pause, corrections, chapter autoplay, original modes')
+            reader.mode.set('長圖捲動')
+            reader.change_mode()
+            reader.deiconify()
+            reader.show(4)
+            wait_for(ready)
+            reader.manual_scroll('moveto', 220 / reader.scroll_height)
+            last_offset = reader.image_offset()
+            assert last_offset > 0
+            reader.close()
+            reader = DesktopReader(root, book / '1')
+            wait_for(ready)
+            assert not reader.running
+            assert reader.chapter == 1 and reader.page == 4
+            assert reader.mode.get() == '長圖捲動'
+            assert abs(reader.image_offset() - last_offset) <= 1 / reader.photo.height()
+            print('PASS: merged width, whole-picture fit, scrolling, manual pause, corrections, autoplay, and reopening at the saved position')
         finally:
             reader.close()
             root.destroy()

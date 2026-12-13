@@ -2,14 +2,62 @@ from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from PIL import Image
 
-from manga_downloader.desktop_reader import decode_image, decode_page, group_fragments, pair_pages, find_chapters, viewport_page, DesktopReader
+from manga_downloader.desktop_reader import (
+    DesktopReader, decode_image, decode_page, find_chapters, group_fragments,
+    load_position, pair_pages, viewport_page)
 
 
 class DesktopReaderTests(unittest.TestCase):
+    def test_reopen_folder_at_saved_chapter_image_and_scroll(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            book = root / 'book'
+            first, second = book / '1', book / '2'
+            for folder in (first, second):
+                folder.mkdir(parents=True)
+                for name in ('1.jpg', '2.jpg', '3.jpg'):
+                    (folder / name).touch()
+
+            reader = DesktopReader.__new__(DesktopReader)
+            reader.folder = book
+            reader.display_key = (second / '3.jpg',)
+            reader.display_mode = ('長圖捲動', '原圖寬度')
+            reader.loading = False
+            reader.saved_position = None
+            reader.canvas = Mock()
+            reader.canvas.yview.return_value = (.25, .5)
+            reader.canvas.winfo_height.return_value = 400
+            reader.photo = Mock()
+            reader.photo.height.return_value = 1800
+            reader.scroll_height = 2000
+            reader.pause = Mock()
+            reader.chapter_box = MagicMock()
+            reader.mode = Mock()
+            reader.mode.get.return_value = '長圖捲動'
+            reader.sizing = Mock()
+            reader.show = Mock()
+            reader.update_merge_buttons = Mock()
+
+            with patch('manga_downloader.desktop_reader.POSITION_DB', root / 'positions.sqlite3'):
+                reader.flush_position()
+                self.assertIsNone(load_position(first))
+                reader.load_folder(book)
+
+            self.assertEqual(reader.chapter, 1)
+            reader.mode.set.assert_called_once_with('長圖捲動')
+            reader.show.assert_called_once_with(2, offset=500 / 1800)
+            reader.scrolls_current = lambda: True
+            reader.start_page_timer = Mock()
+            reader.update_page_controls = Mock()
+            reader.show_screen(0, offset=500 / 1800)
+            self.assertEqual(reader.screen, 1)
+            self.assertEqual(reader.scroll_position, 500)
+            reader.canvas.yview_moveto.assert_called_once_with(.25)
+
     def test_subsecond_playback_interval_and_invalid_input(self):
         class Seconds:
             value = '0.7'
